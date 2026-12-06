@@ -60,7 +60,6 @@ import com.threerings.export.XMLExporter;
 import com.threerings.export.XMLImporter;
 import com.threerings.export.util.LazyOutputStream;
 import com.threerings.util.Copyable;
-import com.threerings.util.FunctionUtil;
 
 import static com.threerings.ClydeLog.log;
 
@@ -126,7 +125,7 @@ public class ConfigGroup<T extends ManagedConfig>
    */
   public void init (ConfigManager cfgmgr)
   {
-    init(cfgmgr, FunctionUtil.getNoopConsumer());
+    init(cfgmgr, error -> { });
   }
 
   /**

@@ -4,18 +4,31 @@ import java.awt.BorderLayout;
 import java.awt.Dimension;
 import java.awt.EventQueue;
 import java.io.File;
+import java.io.IOException;
+import java.awt.image.BufferedImage;
 import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.time.Instant;
+import java.util.List;
+import java.util.Locale;
+
+import javax.imageio.ImageIO;
 
 import javax.swing.JComponent;
 import javax.swing.JPanel;
-import javax.swing.Timer;
 
 import com.samskivert.swing.GroupLayout;
 
 import com.threerings.config.ConfigReference;
 import com.threerings.math.Box;
+import com.threerings.opengl.model.Animation;
+import com.threerings.opengl.model.Model;
+import com.threerings.opengl.model.config.AnimationConfig;
+import com.threerings.opengl.model.config.ArticulatedConfig;
 import com.threerings.opengl.camera.OrbitCameraHandler;
 import com.threerings.opengl.model.config.ModelConfig;
 import com.threerings.opengl.model.tools.ModelViewer;
@@ -24,16 +37,39 @@ import com.threerings.opengl.model.tools.ModelViewer;
  * Minimal SpiralView host used by ThreeRings Studio.
  *
  * The OpenGL AWT canvas still needs a native window, but that window contains only the canvas,
- * starts outside the desktop, and is composited into the Qt client. A small control file lets the
- * Qt model list replace the displayed model without restarting the JVM.
+ * starts outside the desktop, and streams rendered frames into the Qt client. A small control file
+ * lets the Qt model list replace the displayed model without restarting the JVM.
  */
 public final class TrsModelPreview extends ModelViewer
 {
-  public TrsModelPreview (String model, Path controlFile)
+  private static final class Request
+  {
+    final long id;
+    final String model;
+    final String clip;
+    final long startedNanos;
+
+    Request (long id, String model, String clip)
+    {
+      this.id = id;
+      this.model = model;
+      this.clip = clip;
+      startedNanos = System.nanoTime();
+    }
+  }
+
+  private static final class FrameMetrics
+  {
+    float coverage;
+    float centerY;
+  }
+
+  public TrsModelPreview (String model, Path controlFile, Path statusFile, Path frameBase)
   {
     super(model);
-    _currentModel = model;
     _controlFile = controlFile;
+    _statusFile = statusFile;
+    _frameBase = frameBase;
 
     _frame.setJMenuBar(null);
     _frame.setUndecorated(true);
@@ -61,6 +97,9 @@ public final class TrsModelPreview extends ModelViewer
   protected void didInit ()
   {
     super.didInit();
+    // The inherited 16 ms sleep is added after rendering and capture. Pace the
+    // streamed animation frames ourselves to keep the total period near 16.7 ms.
+    _sync60 = false;
     _showEnvironment.setSelected(false);
     ((ModelToolPrefs)_eprefs).updateEnvironment();
     _showGrid.setSelected(false);
@@ -69,9 +108,9 @@ public final class TrsModelPreview extends ModelViewer
     _showStats.setSelected(false);
     _grid.getColor().set(0.21F, 0.21F, 0.21F, 0.0F);
     _compositor.getDefaultBackgroundColor().set(0.20F, 0.20F, 0.20F, 0.0F);
-    scheduleFit();
+    ((OrbitCameraHandler)_camhand).setCoordLimits(-1.5707964F, 1.5707964F, 0.25F, 100F);
     startControlWatcher();
-    System.out.println("TRS_PREVIEW_READY: canvas-only background renderer");
+    System.out.println("TRS_PREVIEW_READY: " + Instant.now() + " canvas-only background renderer");
   }
 
   @Override
@@ -81,7 +120,7 @@ public final class TrsModelPreview extends ModelViewer
     super.willShutdown();
   }
 
-  protected void startControlWatcher ()
+  private void startControlWatcher ()
   {
     if (_controlFile == null) {
       return;
@@ -90,10 +129,14 @@ public final class TrsModelPreview extends ModelViewer
       while (_running) {
         try {
           if (Files.isRegularFile(_controlFile)) {
-            String model = Files.readString(_controlFile, StandardCharsets.UTF_8).trim();
-            if (!model.isEmpty() && !model.equals(_currentModel)) {
-              _currentModel = model;
-              EventQueue.invokeLater(() -> loadModel(model));
+            List<String> lines = Files.readAllLines(_controlFile, StandardCharsets.UTF_8);
+            if (lines.size() >= 2) {
+              long id = Long.parseLong(lines.get(0).trim());
+              String model = lines.get(1).trim();
+              String clip = lines.size() > 2 ? lines.get(2).trim() : "";
+              if (!model.isEmpty()) {
+                offer(new Request(id, model, clip));
+              }
             }
           }
           Thread.sleep(100L);
@@ -101,7 +144,7 @@ public final class TrsModelPreview extends ModelViewer
           Thread.currentThread().interrupt();
           return;
         } catch (Exception e) {
-          System.err.println("TRS_PREVIEW_CONTROL_ERROR: " + e);
+          System.err.println("TRS_PREVIEW_CONTROL_ERROR: " + Instant.now() + " " + e);
         }
       }
     }, "trs-model-preview-control");
@@ -109,38 +152,238 @@ public final class TrsModelPreview extends ModelViewer
     watcher.start();
   }
 
-  protected void loadModel (String model)
+  private synchronized void offer (Request request)
   {
-    String resourcePath = _rsrcmgr.getResourcePath(new File(model));
-    if (resourcePath == null) {
-      System.err.println("TRS_PREVIEW_MODEL_ERROR: outside resource directory: " + model);
+    if (request.id <= _latestRequestId) {
       return;
     }
-    ModelConfig previous = _model.getConfig();
-    if (previous != null) {
-      previous.removeListener(this);
+    _latestRequestId = request.id;
+    _pending = request;
+    if (!_drainScheduled) {
+      _drainScheduled = true;
+      EventQueue.invokeLater(this::drain);
     }
-    ModelConfig.Derived impl = new ModelConfig.Derived();
-    impl.model = new ConfigReference<ModelConfig>(resourcePath);
-    ModelConfig config = new ModelConfig(impl);
-    config.init(_cfgmgr);
-    config.addListener(this);
-    _model.setConfig(config);
-    _model.reset();
-    scheduleFit();
-    System.out.println("TRS_PREVIEW_MODEL: " + resourcePath);
   }
 
-  protected void scheduleFit ()
+  private void drain ()
   {
-    for (int delay : new int[] { 100, 400, 1000 }) {
-      Timer timer = new Timer(delay, event -> fitModel());
-      timer.setRepeats(false);
-      timer.start();
+    Request request;
+    synchronized (this) {
+      request = _pending;
+      _pending = null;
+      if (request == null) {
+        _drainScheduled = false;
+        return;
+      }
+    }
+    loadModel(request);
+    synchronized (this) {
+      if (_pending == null) {
+        _drainScheduled = false;
+      } else {
+        EventQueue.invokeLater(this::drain);
+      }
     }
   }
 
-  protected void fitModel ()
+  private void loadModel (Request request)
+  {
+    _active = request;
+    _fitPasses = 0;
+    _activeRendered = false;
+    _clipAnimation = null;
+    _framesSinceReport = 0;
+    _lastFpsNanos = System.nanoTime();
+    _firstRenderedMs = 0;
+    _captureNanos = 0;
+    _writeNanos = 0;
+    _frame.setSize(request.clip.isEmpty() ? 800 : 480, request.clip.isEmpty() ? 640 : 384);
+    _canvas.setVSyncEnabled(request.clip.isEmpty());
+    publish(request, "LOADING", "Resolving model configuration");
+    try {
+      String resourcePath = _rsrcmgr.getResourcePath(new File(request.model));
+      if (resourcePath == null) {
+        _reportedRequestId = request.id;
+        publish(request, "ERROR", "Model is outside the game resource directory");
+        return;
+      }
+      ModelConfig.Derived impl = new ModelConfig.Derived();
+      impl.model = new ConfigReference<ModelConfig>(resourcePath);
+      ModelConfig config = new ModelConfig(impl);
+      config.init(_cfgmgr);
+      ModelConfig display = config;
+      Model attachment = null;
+      String attachmentBone = null;
+      if (!request.clip.isEmpty() && !(config.getOriginal() instanceof ArticulatedConfig)) {
+        ModelConfig knight = _cfgmgr.getConfig(ModelConfig.class, "character/pc/model.dat");
+        if (knight == null || !(knight.getOriginal() instanceof ArticulatedConfig)) {
+          throw new IllegalArgumentException("The original SK skeleton is unavailable for this model");
+        }
+        ArticulatedConfig skeleton = (ArticulatedConfig)knight.getOriginal().clone();
+        skeleton.attachments = new ArticulatedConfig.Attachment[0];
+        display = new ModelConfig(skeleton);
+        display.init(_cfgmgr);
+        attachment = new Model(this, config);
+        String lower = resourcePath.toLowerCase(Locale.ROOT);
+        attachmentBone = lower.contains("/helm/") ? "bone_helmet" :
+          lower.contains("/shield/") ? "bone_shield" :
+          lower.contains("/weapon/") || lower.contains("/sword/") || lower.contains("/gun/") ? "bone_weapon_r" : "Root";
+      }
+      ModelConfig previous = _model.getConfig();
+      if (previous != null) {
+        previous.removeListener(this);
+      }
+      display.addListener(this);
+      _model.setConfig(display);
+      _model.reset();
+      if (attachment != null) {
+        _model.attach(attachmentBone, attachment);
+        System.out.println("TRS_PREVIEW_ATTACHMENT: " + Instant.now() + " id=" + request.id +
+          " bone=" + attachmentBone + " model=" + resourcePath);
+      }
+      if (!request.clip.isEmpty()) {
+        if (!request.clip.matches("[A-Za-z0-9_/-]+") || request.clip.contains("..")) {
+          throw new IllegalArgumentException("Invalid animation name: " + request.clip);
+        }
+        String clipPath = "character/pc/" + request.clip + ".dat";
+        _model.stopAllAnimations();
+        _clipAnimation = _model.createAnimation(new ConfigReference<AnimationConfig>(clipPath));
+        if (_clipAnimation == null) {
+          throw new IllegalArgumentException("Animation is unavailable for this model: " + clipPath);
+        }
+        _clipAnimation.start();
+        System.out.println("TRS_PREVIEW_ANIMATION: " + Instant.now() + " id=" + request.id + " " + clipPath);
+      }
+      fitModel();
+      publish(request, "CONFIGURED", "Waiting for a rendered frame");
+      System.out.println("TRS_PREVIEW_MODEL: " + Instant.now() + " id=" + request.id + " " + resourcePath);
+    } catch (Exception | LinkageError e) {
+      _reportedRequestId = request.id;
+      publish(request, "ERROR", e.getClass().getSimpleName() + ": " + String.valueOf(e.getMessage()));
+      e.printStackTrace(System.err);
+    }
+  }
+
+  @Override
+  protected void updateView (float elapsed)
+  {
+    super.updateView(elapsed);
+    if (_clipAnimation != null && !_clipAnimation.isPlaying()) {
+      _clipAnimation.start();
+    }
+  }
+
+  @Override
+  protected void renderView ()
+  {
+    try {
+      super.renderView();
+      Request request = _active;
+      if (request == null || request.id != _latestRequestId) {
+        return;
+      }
+      if (_activeRendered) {
+        long interval = request.clip.isEmpty() ? 200000000L : 16666667L;
+        if (_frameBase != null && System.nanoTime() - _lastFrameNanos >= interval) {
+          long captureStart = System.nanoTime();
+          BufferedImage frame = createSnapshot();
+          _captureNanos += System.nanoTime() - captureStart;
+          saveFrame(request, frame);
+        }
+        return;
+      }
+      if (_reportedRequestId == request.id) {
+        return;
+      }
+      _model.updateBounds();
+      Box bounds = _model.getBounds();
+      if (bounds != null && !bounds.isEmpty() && _canvas.getWidth() > 0 && _canvas.getHeight() > 0) {
+        BufferedImage frame = createSnapshot();
+        FrameMetrics metrics = measureFrame(frame);
+        float coverage = metrics.coverage;
+        if (coverage > 0F && _fitPasses < 3 && (coverage < 0.42F || coverage > 0.75F)) {
+          OrbitCameraHandler camera = (OrbitCameraHandler)_camhand;
+          float oldDistance = camera.getCoords().distance;
+          float newDistance = Math.max(0.35F, Math.min(100F, oldDistance * coverage / 0.58F));
+          if (Math.abs(newDistance - oldDistance) > 0.02F) {
+            camera.getCoords().distance = newDistance;
+            _fitPasses++;
+            System.out.println("TRS_PREVIEW_AUTOFRAME: " + Instant.now() + " id=" + request.id +
+              " pass=" + _fitPasses + " coverage=" + coverage + " distance=" + newDistance);
+            return;
+          }
+        }
+        if (coverage > 0F && _fitPasses < 3 && Math.abs(metrics.centerY - 0.5F) > 0.05F) {
+          OrbitCameraHandler camera = (OrbitCameraHandler)_camhand;
+          float shift = (0.5F - metrics.centerY) * camera.getCoords().distance * 0.8F;
+          camera.getTarget().z += shift;
+          _fitPasses++;
+          System.out.println("TRS_PREVIEW_AUTOFRAME: " + Instant.now() + " id=" + request.id +
+            " pass=" + _fitPasses + " centerY=" + metrics.centerY + " targetZ=" + camera.getTarget().z);
+          return;
+        }
+        if (coverage <= 0F) {
+          if (elapsedMs(request) >= 15000L) {
+            _reportedRequestId = request.id;
+            publish(request, "EMPTY", "No distinguishable model pixels after 15 seconds");
+          }
+          return;
+        }
+        _reportedRequestId = request.id;
+        _activeRendered = true;
+        saveFrame(request, frame);
+        publish(request, "RENDERED", "Visible frame rendered; coverage=" + coverage);
+        String capture = System.getProperty("trs.preview.capture");
+        if (capture != null && !capture.isEmpty()) {
+          try {
+            ImageIO.write(frame, "png", new File(capture + "-" + request.id + ".png"));
+          } catch (IOException e) {
+            System.err.println("TRS_PREVIEW_CAPTURE_ERROR: " + Instant.now() + " " + e);
+          }
+        }
+      } else if (elapsedMs(request) >= 15000L) {
+        _reportedRequestId = request.id;
+        publish(request, "EMPTY", "No visible model bounds after 15 seconds");
+      }
+    } catch (RuntimeException | LinkageError e) {
+      Request request = _active;
+      if (request != null && _reportedRequestId != request.id) {
+        _reportedRequestId = request.id;
+        publish(request, "ERROR", "Render failed: " + e.getClass().getSimpleName());
+      }
+      throw e;
+    }
+  }
+
+  private FrameMetrics measureFrame (BufferedImage frame)
+  {
+    FrameMetrics metrics = new FrameMetrics();
+    int width = frame.getWidth(), height = frame.getHeight();
+    int background = frame.getRGB(0, 0);
+    int br = (background >> 16) & 255, bg = (background >> 8) & 255, bb = background & 255;
+    int left = width, top = height, right = -1, bottom = -1, pixels = 0;
+    for (int y = 0; y < height; y += 2) {
+      for (int x = 0; x < width; x += 2) {
+        int color = frame.getRGB(x, y);
+        int difference = Math.abs(((color >> 16) & 255) - br) +
+          Math.abs(((color >> 8) & 255) - bg) + Math.abs((color & 255) - bb);
+        if (difference < 42) {
+          continue;
+        }
+        pixels++;
+        left = Math.min(left, x); right = Math.max(right, x);
+        top = Math.min(top, y); bottom = Math.max(bottom, y);
+      }
+    }
+    if (pixels < 20) {
+      return metrics;
+    }
+    metrics.coverage = Math.max((right - left + 1F) / width, (bottom - top + 1F) / height);
+    metrics.centerY = (top + bottom + 1F) / (2F * height);
+    return metrics;
+  }
+
+  private void fitModel ()
   {
     if (_model == null) {
       return;
@@ -156,18 +399,137 @@ public final class TrsModelPreview extends ModelViewer
     float aspect = Math.max(0.25F, (float)_canvas.getWidth() / Math.max(1, _canvas.getHeight()));
     camera.getCoords().distance = Math.max(2F, Math.min(50F,
       longest * (aspect < 1F ? 2.4F / aspect : 2.4F)));
+    System.out.println("TRS_PREVIEW_FIT: " + Instant.now() + " bounds=" + bounds +
+      " longest=" + longest + " distance=" + camera.getCoords().distance);
+  }
+
+  private static long elapsedMs (Request request)
+  {
+    return (System.nanoTime() - request.startedNanos) / 1000000L;
+  }
+
+  private void saveFrame (Request request, BufferedImage frame)
+  {
+    if (_frameBase == null) {
+      return;
+    }
+    writeFrame(request, frame);
+  }
+
+  private void writeFrame (Request request, BufferedImage frame)
+  {
+    boolean animation = !request.clip.isEmpty();
+    Path destination = Path.of(_frameBase + "-" + request.id + (animation ? ".raw" : ".png"));
+    Path temporary = destination.resolveSibling(destination.getFileName() + ".tmp");
+    long writeStart = System.nanoTime();
+    try {
+      if (animation) {
+        int width = frame.getWidth(), height = frame.getHeight();
+        int[] pixels = frame.getRGB(0, 0, width, height, null, 0, width);
+        ByteBuffer buffer = ByteBuffer.allocate(12 + pixels.length * 4).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.put((byte)'T').put((byte)'R').put((byte)'S').put((byte)'4');
+        buffer.putInt(width).putInt(height);
+        for (int pixel : pixels) buffer.putInt(pixel);
+        Files.write(temporary, buffer.array());
+      } else {
+        ImageIO.write(frame, "png", temporary.toFile());
+      }
+      replaceFile(temporary, destination);
+      _writeNanos += System.nanoTime() - writeStart;
+      _lastFrameNanos = System.nanoTime();
+      if (animation && ++_framesSinceReport >= 120) {
+        long now = System.nanoTime();
+        double fps = _lastFpsNanos == 0 ? 0 : _framesSinceReport * 1e9 / (now - _lastFpsNanos);
+        System.out.println("TRS_PREVIEW_FPS: " + Instant.now() + " id=" + request.id + " fps=" + fps +
+          " captureMs=" + (_captureNanos / 120000000.0) + " writeMs=" + (_writeNanos / 120000000.0));
+        publish(request, "RENDERED", String.format(Locale.ROOT, "%.1f fps streamed (60 fps target)", fps));
+        _lastFpsNanos = now;
+        _framesSinceReport = 0;
+        _captureNanos = 0;
+        _writeNanos = 0;
+      }
+    } catch (IOException e) {
+      System.err.println("TRS_PREVIEW_FRAME_ERROR: " + Instant.now() + " id=" + request.id + " " + e);
+    }
+  }
+
+  private static void replaceFile (Path temporary, Path destination)
+    throws IOException
+  {
+    IOException failure = null;
+    for (int attempt = 0; attempt < 20; attempt++) {
+      try {
+        try {
+          Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE,
+            StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+          Files.move(temporary, destination, StandardCopyOption.REPLACE_EXISTING);
+        }
+        return;
+      } catch (IOException e) {
+        failure = e;
+        try {
+          Thread.sleep(10L);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          break;
+        }
+      }
+    }
+    throw failure;
+  }
+
+  private void publish (Request request, String state, String detail)
+  {
+    long elapsed = elapsedMs(request);
+    if ("RENDERED".equals(state)) {
+      if (_firstRenderedMs == 0) _firstRenderedMs = elapsed;
+      elapsed = _firstRenderedMs;
+    }
+    String message = detail.replace('\r', ' ').replace('\n', ' ');
+    System.out.println("TRS_PREVIEW_STATE: " + Instant.now() + " id=" + request.id +
+      " state=" + state + " elapsedMs=" + elapsed + " " + message);
+    System.out.flush();
+    if (_statusFile == null) {
+      return;
+    }
+    Path temporary = _statusFile.resolveSibling(_statusFile.getFileName() + ".tmp");
+    try {
+      Files.writeString(temporary, request.id + "\n" + state + "\n" + elapsed + "\n" + message,
+        StandardCharsets.UTF_8);
+      replaceFile(temporary, _statusFile);
+    } catch (IOException e) {
+      System.err.println("TRS_PREVIEW_STATUS_ERROR: " + Instant.now() + " " + e);
+    }
   }
 
   public static void main (String[] args)
   {
     if (args.length < 1) {
-      throw new IllegalArgumentException("Expected model path and optional control-file path");
+      throw new IllegalArgumentException("Expected model path and control/status/frame file paths");
     }
     Path control = args.length > 1 ? Path.of(args[1]) : null;
-    new TrsModelPreview(args[0], control).startup();
+    Path status = args.length > 2 ? Path.of(args[2]) : null;
+    Path frameBase = args.length > 3 ? Path.of(args[3]) : null;
+    new TrsModelPreview(args[0], control, status, frameBase).startup();
   }
 
-  protected final Path _controlFile;
-  protected volatile String _currentModel;
-  protected volatile boolean _running = true;
+  private final Path _controlFile;
+  private final Path _statusFile;
+  private final Path _frameBase;
+  private volatile boolean _running = true;
+  private volatile long _latestRequestId;
+  private Request _pending;
+  private boolean _drainScheduled;
+  private Request _active;
+  private long _reportedRequestId;
+  private int _fitPasses;
+  private boolean _activeRendered;
+  private long _lastFrameNanos;
+  private Animation _clipAnimation;
+  private long _lastFpsNanos;
+  private int _framesSinceReport;
+  private long _captureNanos;
+  private long _writeNanos;
+  private volatile long _firstRenderedMs;
 }

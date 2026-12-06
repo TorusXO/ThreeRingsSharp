@@ -13,7 +13,7 @@ import bpy
 from mathutils import Matrix
 
 
-def import_bundle(bundle_path):
+def import_bundle(bundle_path, selected_clip=None):
     if bpy.app.version >= (4, 4, 0):
         raise RuntimeError("Run this importer in Blender 4.2 LTS; the resulting .blend can be opened in newer Blender versions. Layered Action authoring is not implemented here.")
     data = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
@@ -59,7 +59,10 @@ def import_bundle(bundle_path):
     index = {name: i for i, name in enumerate(names)}
     actions = []
     max_error = 0.0
-    for clip in data["clips"]:
+    clips = [clip for clip in data["clips"] if selected_clip is None or clip["name"] == selected_clip]
+    if not clips:
+        raise ValueError(f"Animation clip is unavailable: {selected_clip}")
+    for clip in clips:
         rate = clip["rate"]
         if not math.isfinite(rate) or rate <= 0:
             raise ValueError(f"Invalid frame rate: {clip['name']}")
@@ -124,19 +127,26 @@ def import_bundle(bundle_path):
     return rig, actions
 
 
-def export_fbx(rig, actions, directory):
+def export_fbx(rig, actions, directory, include_meshes=False):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     scene = bpy.context.scene
     for action in actions:
         rig.animation_data.action = action
+        bpy.ops.object.select_all(action="DESELECT")
+        rig.select_set(True)
+        if include_meshes:
+            for obj in bpy.data.objects:
+                if obj.type == "MESH" and obj.parent == rig:
+                    obj.select_set(True)
+        bpy.context.view_layer.objects.active = rig
         scene.frame_start = 1
         scene.frame_end = math.ceil(action.frame_range[1])
         path = directory / (action["trs_source"].replace("/", "__") + ".fbx")
         if path.exists():
             raise FileExistsError(path)
         bpy.ops.export_scene.fbx(filepath=str(path), use_selection=True,
-            object_types={"ARMATURE"}, add_leaf_bones=False, bake_anim=True,
+            object_types={"ARMATURE", "MESH"} if include_meshes else {"ARMATURE"}, add_leaf_bones=False, bake_anim=True,
             bake_anim_use_all_actions=False, bake_anim_use_nla_strips=False,
             bake_anim_simplify_factor=0.0, axis_forward="-Z", axis_up="Y")
 

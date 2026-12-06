@@ -9,6 +9,7 @@ import bpy
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from import_blender import import_bundle, export_fbx
 from import_scene_blender import import_scene
+from attach_model_blender import attach_model
 from rename_ue_bones import rename
 
 parser = argparse.ArgumentParser()
@@ -19,6 +20,9 @@ parser.add_argument("--logical-bundle", help="Final named JSON path after the st
 parser.add_argument("--ue-names", action="store_true")
 parser.add_argument("--fbx", action="store_true")
 parser.add_argument("--glb", action="store_true", help="Export selected model as a single glTF binary")
+parser.add_argument("--model-bundle", help="Selected model scene bundle to attach to the original SK armature")
+parser.add_argument("--logical-model-bundle", help="Published selected model JSON path")
+parser.add_argument("--clip", help="Export only this named animation Action")
 parser.add_argument("--color-node", help="Optional .blend library containing ColorReplacementNode")
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
 destination = Path(args.destination).resolve()
@@ -29,11 +33,13 @@ if bpy.app.version[:2] != (4, 2):
 bpy.ops.object.select_all(action="SELECT")
 bpy.ops.object.delete(use_global=False)
 if args.mode == "animation":
-    rig, actions = import_bundle(args.bundle)
+    rig, actions = import_bundle(args.bundle, args.clip)
+    if args.model_bundle:
+        attach_model(args.model_bundle, rig, args.logical_model_bundle)
     if args.ue_names:
         rename(rig)
     if args.fbx:
-        export_fbx(rig, actions, destination.parent / "fbx")
+        export_fbx(rig, actions, destination.parent / "fbx", include_meshes=bool(args.model_bundle))
 else:
     root = import_scene(args.bundle)
     if args.logical_bundle:
@@ -49,7 +55,7 @@ if args.logical_bundle:
     published = str(Path(args.logical_bundle).resolve().parent)
     for image in bpy.data.images:
         if image.filepath and image.filepath.startswith(staged):
-            image.filepath = published + image.filepath[len(staged):]
+            image.filepath = str(Path(published) / Path(image.filepath).name)
 if args.color_node:
     # Preserve the user's editable node; native baked materials remain the default.
     with bpy.data.libraries.load(str(Path(args.color_node).resolve()), link=False) as (source, target):

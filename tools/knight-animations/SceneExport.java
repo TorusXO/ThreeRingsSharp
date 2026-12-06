@@ -6,7 +6,8 @@ import java.util.*;
 
 /** Static scene geometry export using the installed game's configuration resolver. */
 public final class SceneExport {
-    static Class<?> cm, refClass, modelClass, transformClass;
+    static Class<?> cm, refClass, modelClass, transformClass, globalClass, globalOriginalClass;
+    static Object missingGlobal;
     static Object manager;
     static Object rootManager;
     static boolean actorsLoaded=false;
@@ -34,6 +35,18 @@ public final class SceneExport {
     static Object opt(Object o,String n){try{return f(o,n);}catch(Exception e){return null;}}
     static Map<String,Object> map(Object...p){return KnightAnimationExport.map(p);}
     static Object call(Object o,String name)throws Exception{return o.getClass().getMethod(name).invoke(o);}
+    static Method publicMethod(Class<?> owner,Class<?> result,boolean isStatic,Class<?>... parameters)throws NoSuchMethodException {
+        Method match=null;
+        for(Method method:owner.getDeclaredMethods()){
+            int modifiers=method.getModifiers();
+            if(!Modifier.isPublic(modifiers)||Modifier.isStatic(modifiers)!=isStatic||method.getReturnType()!=result||
+                !Arrays.equals(method.getParameterTypes(),parameters))continue;
+            if(match!=null)throw new NoSuchMethodException("Ambiguous game method on "+owner.getName()+" returning "+result.getTypeName());
+            match=method;
+        }
+        if(match==null)throw new NoSuchMethodException("Missing game method on "+owner.getName()+" returning "+result.getTypeName());
+        return match;
+    }
     static org.w3c.dom.Element child(org.w3c.dom.Element element,String tag){
         if(element==null)return null;
         for(org.w3c.dom.Node node=element.getFirstChild();node!=null;node=node.getNextSibling())
@@ -52,8 +65,7 @@ public final class SceneExport {
         org.w3c.dom.Element java=document.createElement("java");java.setAttribute("class","com.threerings.export.XMLImporter");java.setAttribute("version","1.0");document.appendChild(java);
         org.w3c.dom.Element object=document.createElement("object");object.setAttribute("class","com.threerings.config.ConfigReference");java.appendChild(object);
         for(org.w3c.dom.Node node=element.getFirstChild();node!=null;node=node.getNextSibling())object.appendChild(document.importNode(node,true));
-        Object reader=Class.forName("com.threerings.export.XMLImporter").getConstructor(InputStream.class).newInstance(new ByteArrayInputStream(xml(document).getBytes("UTF-8")));
-        try{return call(reader,"qe");}finally{call(reader,"close");}
+        return KnightAnimationExport.readImportedObject("XMLImporter",new ByteArrayInputStream(xml(document).getBytes("UTF-8")));
     }
     static Object resolveGlobal(Object sceneManager,Object reference,Set<String>visited)throws Exception{
         String key=name(reference);
@@ -62,9 +74,8 @@ public final class SceneExport {
             if(!visited.add(key))throw new IOException("Cyclic scene-global reference: "+visited);
             try{return resolveGlobal(sceneManager,alias.targetReference,visited);}finally{visited.remove(key);}
         }
-        Object original=resolve(sceneManager,Class.forName("com.threerings.tudey.config.SceneGlobalConfig"),reference);
-        Class<?> originalClass=Class.forName("com.threerings.tudey.config.SceneGlobalConfig$Original");
-        if(originalClass.isInstance(original)&&original!=Class.forName("com.threerings.tudey.config.SceneGlobalConfig").getField("bSl").get(null))return original;
+        Object original=resolve(sceneManager,globalClass,reference);
+        if(globalOriginalClass.isInstance(original)&&original!=missingGlobal)return original;
         throw new IOException("Missing scene-global configuration: "+key);
     }
     static Object resolve(Object mgr,Class<?> type,Object ref)throws Exception {
@@ -115,6 +126,18 @@ public final class SceneExport {
         issues.add(map("source",source,"reason",reason,"severity",limitation?"limitation":"error"));
     }}
     static Throwable cause(Throwable e){while(e.getCause()!=null)e=e.getCause();return e;}
+    static Object createConfigGroup(Object manager,Class<?> configClass)throws Exception {
+        Class<?> groupClass=Class.forName("com.threerings.config.ConfigGroup");
+        // The current game declares this constructor protected. SpiralView's Clyde exposes it publicly.
+        Constructor<?> constructor=groupClass.getDeclaredConstructor(Class.class);
+        constructor.setAccessible(true);
+        Object group=constructor.newInstance(configClass);
+        Field managerField=groupClass.getDeclaredField("_cfgmgr");
+        managerField.setAccessible(true);
+        managerField.set(group,manager);
+        ((Map)f(manager,"_groups")).put(configClass,group);
+        return group;
+    }
     static Object createManager(Path rsrc)throws Exception {
         resources=rsrc;
         System.setProperty("resource_dir",rsrc.toString());
@@ -125,29 +148,48 @@ public final class SceneExport {
         Object root=cm.getConstructor(rm,msg,String.class).newInstance(resourceManager,msg.getConstructor(String.class).newInstance("rsrc.i18n"),"config/");
         // Loading unrelated gameplay groups fails on stripped game classes. Initialize
         // only the render/scene groups; retain the game's resource-class registry.
-        Method props=cm.getDeclaredMethod("kV");props.setAccessible(true);props.invoke(root);
+        Method props=null;
+        for(String name:new String[]{"lc","kV"}){
+            try{
+                Method candidate=cm.getDeclaredMethod(name);
+                if(candidate.getReturnType()==void.class&&Modifier.isProtected(candidate.getModifiers())){props=candidate;break;}
+            }catch(NoSuchMethodException ignored){ }
+        }
+        if(props==null)throw new NoSuchMethodException("Cannot locate the game config manager's registry loader");
+        props.setAccessible(true);props.invoke(root);
         Field cache=cm.getDeclaredField("_resources");cache.setAccessible(true);cache.set(root,new HashMap<>());
         Method load=cm.getDeclaredMethod("d",Class.class,java.util.function.Consumer.class);load.setAccessible(true);
         for(String type:new String[]{"com.threerings.tudey.config.TileConfig","com.threerings.tudey.config.PlaceableConfig","com.threerings.opengl.material.config.MaterialConfig","com.threerings.opengl.renderer.config.TextureConfig"})
             load.invoke(root,Class.forName(type),(java.util.function.Consumer<Exception>)(e)->issue(type,e.toString()));
         Path legacyPlaceables=rsrc.getParent().resolve("placeable_projectx.dat");
-        if(!Files.isRegularFile(rsrc.resolve("config/placeable.dat"))&&Files.isRegularFile(legacyPlaceables)){
-            Object group=cm.getMethod("bd",Class.class).invoke(root,Class.forName("com.threerings.tudey.config.PlaceableConfig"));
-            Object[]configs=(Object[])KnightAnimationExport.read(legacyPlaceables);
+        String bundledPlaceables=System.getProperty("trs.legacyPlaceables","");
+        if(!Files.isRegularFile(rsrc.resolve("config/placeable.dat"))&&
+            (Files.isRegularFile(legacyPlaceables)||!bundledPlaceables.isEmpty())){
+            Class<?> placeable=Class.forName("com.threerings.tudey.config.PlaceableConfig");
+            Object group=((Map)f(root,"_groups")).get(placeable);
+            Object[] configs;
+            if(Files.isRegularFile(legacyPlaceables))configs=(Object[])KnightAnimationExport.read(legacyPlaceables);
+            else{
+                legacyPlaceables=Paths.get(bundledPlaceables);
+                try(InputStream stream=Files.newInputStream(legacyPlaceables)){
+                    configs=(Object[])KnightAnimationExport.readImportedObject("XMLImporter",stream);
+                }
+            }
             Method add=group.getClass().getMethod("a",Class.forName("com.threerings.config.ManagedConfig"));
             for(Object config:configs)if(config!=null)add.invoke(group,config);
             System.out.println("Loaded external placeable config: "+legacyPlaceables+" ("+configs.length+" definitions)");
         }
         // Global groups contain stripped gameplay types; retain the readable entries.
-        Class<?> global=Class.forName("com.threerings.tudey.config.SceneGlobalConfig");
-        Class<?> groupClass=Class.forName("com.threerings.config.ConfigGroup");
-        Object globals=groupClass.getConstructor(Class.class).newInstance(global);
-        Field managerField=groupClass.getDeclaredField("_cfgmgr");managerField.setAccessible(true);managerField.set(globals,root);
-        ((Map)f(root,"_groups")).put(global,globals);
+        globalClass=Class.forName("com.threerings.tudey.config.SceneGlobalConfig");
+        globalOriginalClass=Class.forName("com.threerings.tudey.config.SceneGlobalConfig$Original");
+        Object globals=createConfigGroup(root,globalClass);
+        missingGlobal=Arrays.stream(globalClass.getFields())
+            .filter(field->Modifier.isStatic(field.getModifiers())&&field.getType()==globalOriginalClass)
+            .findFirst().orElseThrow(()->new NoSuchFieldException("SceneGlobalConfig missing-config sentinel")).get(null);
         Path globalFile=rsrc.resolve("config/scene_global.dat");
         Object[] globalConfigs=legacyGlobals==null?(Files.isRegularFile(globalFile)?(Object[])KnightAnimationExport.read(globalFile):new Object[0]):readLegacyGlobals(legacyGlobals);
         for(Object config:globalConfigs)
-            if(config!=null)groupClass.getMethod("a",Class.forName("com.threerings.config.ManagedConfig")).invoke(globals,config);
+            if(config!=null)globals.getClass().getMethod("a",Class.forName("com.threerings.config.ManagedConfig")).invoke(globals,config);
         rootManager=root;return root;
     }
     static Object[] readLegacyGlobals(Path path)throws Exception {
@@ -181,8 +223,7 @@ public final class SceneExport {
         }
         ByteArrayOutputStream bytes=new ByteArrayOutputStream();
         javax.xml.transform.TransformerFactory.newInstance().newTransformer().transform(new javax.xml.transform.dom.DOMSource(document),new javax.xml.transform.stream.StreamResult(bytes));
-        Object reader=Class.forName("com.threerings.export.XMLImporter").getConstructor(InputStream.class).newInstance(new ByteArrayInputStream(bytes.toByteArray()));
-        try{return (Object[])call(reader,"qe");}finally{call(reader,"close");}
+        return (Object[])KnightAnimationExport.readImportedObject("XMLImporter",new ByteArrayInputStream(bytes.toByteArray()));
     }
     static float[][] array(Object config,int count)throws Exception {
         if(config==null)return null;
@@ -354,7 +395,18 @@ public final class SceneExport {
         int[] repaired=repairNormals(positions,normals,faces,source);
         if(repaired[0]>0)issue(source,"Invalid source normals repaired for "+repaired[0]+" vertices in mesh "+meshes.size()+" ("+repaired[1]+" zero-area fallbacks)");
         int id=meshes.size();meshIds.put(key,id);
-        meshes.add(map("name",source+"/"+f(visible,"texture"),"positions",positions,"normals",normals,"uv",uv,"colors",array(opt(geometry,"colorArray"),count),"faces",faces,"material",mat));
+        Map<String,Object> record=map("name",source+"/"+f(visible,"texture"),"positions",positions,"normals",normals,"uv",uv,"colors",array(opt(geometry,"colorArray"),count),"faces",faces,"material",mat);
+        Object boneNames=opt(geometry,"bones");
+        if(boneNames instanceof String[]){
+            Method attribute=geometry.getClass().getMethod("getVertexAttribArray",String.class);
+            Object boneIndices=attribute.invoke(geometry,"boneIndices");
+            Object weights=attribute.invoke(geometry,"boneWeights");
+            if(boneIndices==null||weights==null)throw new IOException("Skinned mesh has no bone indices or weights: "+source);
+            record.put("bones",boneNames);
+            record.put("boneIndices",array(boneIndices,count));
+            record.put("boneWeights",array(weights,count));
+        }
+        meshes.add(record);
         return id;
     }
     static void meshSet(Object set,Object impl,Object mgr,String source,double[][]transform,List<Map<String,Object>>parts)throws Exception {
@@ -411,16 +463,14 @@ public final class SceneExport {
                 for(Object c:(Object[])f(impl,"cases")){
                     Object expression=f(c,"condition");
                     Object evaluator=expression.getClass().getMethod("a",Class.forName("com.threerings.expr.aq")).invoke(expression,new Object[]{null});
-                    Method evaluate=Class.forName("com.threerings.expr.BooleanExpression$a").getMethod("qA");
+                    Method evaluate=publicMethod(Class.forName("com.threerings.expr.BooleanExpression$a"),boolean.class,false);
                     if((Boolean)evaluate.invoke(evaluator)){child=f(c,"model");t=f(c,"transform");break;}
                 }
                 if(child!=null)for(Map<String,Object>part:asset(child,mgr,stack))parts.add(transformed(part,matrix(t)));
             }else if(type.equals("Wrapper")&&opt(impl,"actor")!=null){
                 if(!actorsLoaded){
                     actorsLoaded=true;Class<?>actorClass=Class.forName("com.threerings.tudey.config.ActorConfig");
-                    Object group=Class.forName("com.threerings.config.ConfigGroup").getConstructor(Class.class).newInstance(actorClass);
-                    Field cfgmgr=group.getClass().getDeclaredField("_cfgmgr");cfgmgr.setAccessible(true);cfgmgr.set(group,rootManager);
-                    ((Map)f(rootManager,"_groups")).put(actorClass,group);
+                    Object group=createConfigGroup(rootManager,actorClass);
                     Method add=group.getClass().getMethod("a",Class.forName("com.threerings.config.ManagedConfig"));
                     for(Object actorConfig:(Object[])KnightAnimationExport.read(resources.resolve("config/actor.dat")))if(actorConfig!=null)add.invoke(group,actorConfig);
                 }
@@ -438,6 +488,23 @@ public final class SceneExport {
                         sky.put("configuration",snapshot(effect,0));parts.add(sky);
                     }
                 }
+            }else if(type.equals("MetaParticleSystemConfig")&&source.replace('\\','/').endsWith("character/pc/face/part_ambient_faceblink.dat")){
+                // The knight face is stored as a one-particle model emitter instead of a
+                // conventional attachment. Omitting it leaves helmets floating above an
+                // empty neck. Export one copy of each referenced face model; blink timing
+                // remains runtime metadata because Blender Actions only contain the rig.
+                Set<String> emitted=new HashSet<>();
+                for(Object layer:(Object[])f(impl,"layers")){
+                    Object layerName=opt(layer,"name");
+                    if(layerName!=null&&!"Eyes".equals(String.valueOf(layerName)))continue;
+                    Object child=opt(layer,"model");
+                    if(child==null||!emitted.add(name(child)))continue;
+                    double[][]t=opt(layer,"transform")==null?identity():matrix(f(layer,"transform"));
+                    try{for(Map<String,Object>part:asset(child,mgr,stack))parts.add(transformed(part,t));}
+                    catch(Exception e){issue(source+" face model "+child,cause(e).toString());}
+                }
+                issue(source,"Runtime feature retained as metadata: face blink timing is not recreated; the fixed face model is exported");
+                if(parts.isEmpty())marker(parts,source,type,impl);
             }else if(type.equals("ComponentBillboardConfig")){
                 issue(source,"GUI text billboard retained as metadata; not a stored mesh");
                 marker(parts,source,type,impl);
@@ -448,8 +515,15 @@ public final class SceneExport {
                     Object child=f(attachment,"model");if(child==null)continue;
                     String target=(String)f(attachment,"node");double[][]base=nodes.get(target);
                     if(base==null){issue(source,"Attachment node not found: "+target);continue;}
-                    double[][]t=mul(base,matrix(f(attachment,"transform")));
-                    try{for(Map<String,Object>part:asset(child,mgr,stack))parts.add(transformed(part,t));}
+                    double[][]attachmentLocal=matrix(f(attachment,"transform")),t=mul(base,attachmentLocal);
+                    try{for(Map<String,Object>part:asset(child,mgr,stack)){
+                        Map<String,Object> placed=transformed(part,t);
+                        if(!placed.containsKey("bone")){
+                            placed.put("bone",target);
+                            placed.put("boneLocalMatrix",transformed(part,attachmentLocal).get("matrix"));
+                        }
+                        parts.add(placed);
+                    }}
                     catch(Exception e){issue(source+" attachment "+child,cause(e).toString());}
                 }
             }else if(source.startsWith("editor/")){ /* editor-only markers remain as metadata */ }
@@ -476,7 +550,7 @@ public final class SceneExport {
                 if(separator<=0)throw new IllegalArgumentException("Model parameter must be name=value: "+args[i]);
                 ((Map)f(reference,"_arguments")).put(args[i].substring(0,separator),args[i].substring(separator+1));
             }
-            for(Map<String,Object>part:asset(reference,root,new HashSet<>()))instances.add(map("entry",0,"type","Model","model",source,"reference",source,"mesh",part.get("mesh"),"matrix",part.get("matrix"),"skybox",part.get("skybox"),"kind",part.get("kind"),"detail",part.get("detail"),"configuration",part.get("configuration")));
+            for(Map<String,Object>part:asset(reference,root,new HashSet<>()))instances.add(map("entry",0,"type","Model","model",source,"reference",source,"mesh",part.get("mesh"),"matrix",part.get("matrix"),"bone",part.get("bone"),"boneLocalMatrix",part.get("boneLocalMatrix"),"skybox",part.get("skybox"),"kind",part.get("kind"),"detail",part.get("detail"),"configuration",part.get("configuration")));
             Files.createDirectories(out);
             writeScene(out,map("format","trs-scene-1","name",source,"source",scenePath.toString(),"resourceDirectory",rsrc.toString(),"meshes",meshes,"materials",materials,"instances",instances,"metadata",metadata),map("meshCount",meshes.size(),"instanceCount",instances.size(),"issues",issues));
             if(meshes.isEmpty())throw new IOException("No mesh geometry resolved; see scene-report.json for runtime-only effects");
@@ -486,7 +560,11 @@ public final class SceneExport {
         scene.getClass().getMethod("init",cm).invoke(scene,root);manager=call(scene,"getConfigManager");
         String internalName=String.valueOf(f(scene,"name"));
         if(displayName.isEmpty())displayName=scenePath.getFileName().toString().replaceFirst("(?i)\\.dat$","");
-        Collection<?>entries=(Collection<?>)call(scene,"adH");int entryId=0,visualEntries=0,emptyEntries=0;
+        Collection<?>entries=(Collection<?>)publicMethod(scene.getClass(),Collection.class,false).invoke(scene);
+        Class<?> tileOriginal=Class.forName("com.threerings.tudey.config.TileConfig$Original");
+        Class<?> placeableOriginal=Class.forName("com.threerings.tudey.config.PlaceableConfig$Original");
+        float elevationScale=(Float)publicMethod(Class.forName("com.threerings.tudey.util.p"),float.class,true,int.class).invoke(null,1);
+        int entryId=0,visualEntries=0,emptyEntries=0;
         for(Object entry:entries){
             String kind=entry.getClass().getSimpleName();kinds.merge(kind,1,Integer::sum);int id=entryId++;
             try{
@@ -498,7 +576,7 @@ public final class SceneExport {
                         issue("Entry "+id+" GlobalEntry","Runtime feature retained as metadata: null scene-global entry has no model reference");
                         continue;
                     }
-                    Object original=entry.getClass().getMethod("az",cm).invoke(entry,manager);
+                    Object original=publicMethod(entry.getClass(),globalOriginalClass,false,cm).invoke(entry,manager);
                     LegacyAlias alias=legacyAliases.get(name(reference));
                     Map<?,?> selected=(Map<?,?>)f(reference,"_arguments");
                     String runtimeDefinition=legacyRuntimeGlobals.get(name(reference));
@@ -508,9 +586,9 @@ public final class SceneExport {
                         continue;
                     }
                     Object parameterModel=selected.get("Model");
-                    boolean directModel=original==Class.forName("com.threerings.tudey.config.SceneGlobalConfig").getField("bSl").get(null)
+                    boolean directModel=original==missingGlobal
                         &&name(reference).equals("Environment/Model")&&refClass.isInstance(parameterModel);
-                    if(!directModel&&original==Class.forName("com.threerings.tudey.config.SceneGlobalConfig").getField("bSl").get(null))original=resolveGlobal(manager,reference,new LinkedHashSet<>());
+                    if(!directModel&&original==missingGlobal)original=resolveGlobal(manager,reference,new LinkedHashSet<>());
                     Object model=directModel?parameterModel:opt(original,"model");
                     metadata.add(map("id",id,"type",kind,"reference",String.valueOf(reference),"configuration",directModel?map("kind","parameterized environment model","model",String.valueOf(model)):snapshot(original,0),"selectedArguments",snapshot(selected,0),"legacyAlias",alias==null?null:map("target",alias.target,"targetReference",String.valueOf(alias.targetReference),"definitionXml",alias.definition)));
                     if(model!=null)for(Map<String,Object>part:asset(model,manager,new HashSet<>())){
@@ -520,8 +598,7 @@ public final class SceneExport {
                     continue;
                 }
                 if(!kind.equals("TileEntry")&&!kind.equals("PlaceableEntry")){metadata.add(map("id",id,"type",kind,"reference",String.valueOf(reference)));continue;}
-                String method=kind.equals("TileEntry")?"aC":"aB";
-                Object original=entry.getClass().getMethod(method,cm).invoke(entry,manager);
+                Object original=publicMethod(entry.getClass(),kind.equals("TileEntry")?tileOriginal:placeableOriginal,false,cm).invoke(entry,manager);
                 if(original==null)throw new IOException("Missing scene entry configuration: "+reference);
                 Object model=f(original,"model");if(model==null){emptyEntries++;continue;}
                 if(name(model).equals("editor/error/model.dat")){
@@ -532,9 +609,9 @@ public final class SceneExport {
                 Object transform;
                 if(kind.equals("TileEntry")){
                     Object location=f(entry,"_location");
-                    placements.put(Integer.toString(id),map("type",kind,"x",f(location,"x"),"y",f(location,"y"),"width",f(original,"width"),"height",f(original,"height"),"rotation",f(entry,"rotation"),"elevation",f(entry,"elevation"),"elevationScale",Class.forName("com.threerings.tudey.util.p").getMethod("hc",int.class).invoke(null,1)));
+                    placements.put(Integer.toString(id),map("type",kind,"x",f(location,"x"),"y",f(location,"y"),"width",f(original,"width"),"height",f(original,"height"),"rotation",f(entry,"rotation"),"elevation",f(entry,"elevation"),"elevationScale",elevationScale));
                     transform=transformClass.getConstructor().newInstance();
-                    entry.getClass().getMethod("a",Class.forName("com.threerings.tudey.config.TileConfig$Original"),transformClass).invoke(entry,original,transform);
+                    entry.getClass().getMethod("a",tileOriginal,transformClass).invoke(entry,original,transform);
                 }else {transform=f(entry,"transform");placements.put(Integer.toString(id),map("type",kind,"matrix",matrix(transform)));}
                 List<Map<String,Object>>parts=asset(model,manager,new HashSet<>());
                 String modelName=name(model);

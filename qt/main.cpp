@@ -2,14 +2,12 @@
 #include <QProcess>
 #include <QSaveFile>
 #include <QCryptographicHash>
+#include <QElapsedTimer>
+#include <QtEndian>
 #include <QRegularExpression>
 #include <QUuid>
 #include <algorithm>
 #include <functional>
-#ifdef Q_OS_WIN
-#include <windows.h>
-#include <dwmapi.h>
-#endif
 
 struct Step { QString title, program; QStringList arguments; int maximumExit = 0; };
 struct SceneIdentity { QString id, title, method; };
@@ -19,35 +17,50 @@ struct SceneIdentity { QString id, title, method; };
 class Studio : public QMainWindow {
     QLineEdit *game, *blender, *java, *archive, *output, *globals, *colorNode, *ueCharacter;
     QTabWidget *tabs;
-    QListWidget *levels, *skies, *models;
+    QListWidget *levels, *skies, *models, *animations;
     QTreeWidget *modelHierarchy, *modelProperties;
     QComboBox *modelVariant;
     QCheckBox *glb;
     QLabel *modelSummary;
     QFormLayout *modelChoices;
+    QGroupBox *modelChoicesBox = nullptr;
     QMap<QString,QComboBox*> modelChoiceEditors;
     QPlainTextEdit *log;
     QLabel *status;
-    QPushButton *run, *cancel, *openResult;
+    QPushButton *cancel, *openResult;
+    QList<QAbstractButton*> exportButtons;
     QCheckBox *ueNames, *fbx;
     QProgressBar *progress;
     QProcess process;
     QProcess *inspectProcess = nullptr;
     QProcess *previewProcess = nullptr;
     QWidget *previewHost = nullptr;
-    QWidget *previewOverlay = nullptr;
     QLabel *previewPlaceholder = nullptr;
-#ifdef Q_OS_WIN
-    HTHUMBNAIL previewThumbnail = nullptr;
-    HWND previewSourceWindow = nullptr;
-#endif
+    QLabel *animationPreview = nullptr;
+    QLabel *activePreview = nullptr, *activePreviewState = nullptr;
+    QProcess *catalogProcess = nullptr;
+    QCheckBox *attachModel = nullptr;
+    QTimer *previewPollTimer = nullptr;
+    QImage previewImage;
     QList<Step> pending;
     Step active;
     QFile logFile;
     QString resultPath, ueResultPath, bundlePath, mode, selectedOutput, stagingPath, exportPrefix, previousPrefix, currentSource;
-    QString previewControlPath;
+    QString previewControlPath, previewStatusPath, previewFrameBase, previewFramePath;
+    QString previewRequestName, previewStage, previewDetail;
+    QString lastPreviewLoggedStage;
+    quint64 previewRequestId = 0;
+    qint64 previewRendererMs = 0;
+    bool previewClosing = false;
+    QElapsedTimer previewElapsed;
+    QDateTime previewFrameModified;
     QString batchModelVariant;
     QString batchUeFbxClips;
+    QString batchAnimationClip, batchAnimationModel;
+    QString selectedAnimationClip;
+    bool selectedAnimationAttached = false;
+    bool exportSelectedAnimationRequested = false;
+    bool animationPreviewActive = false;
     SceneIdentity currentScene;
     QHash<QString,QString> sceneNames,sceneFingerprints;
     bool batch = false, busy = false, cancelled = false, openModelInBlender = false;
@@ -59,27 +72,19 @@ class Studio : public QMainWindow {
     QString blenderExecutable() const {return blender->text().isEmpty()?bundledBlender():blender->text();}
     QString javaExecutable() const {
         if(!java->text().isEmpty())return java->text();
-        const QString gameRuntime=QDir(game->text()).filePath("java_vm");
-        const QString gameJava=QDir(gameRuntime).filePath("bin/java.exe");
-        if(QFileInfo::exists(gameJava)&&!QFileInfo::exists(QDir(gameRuntime).filePath("lib/ext")))return gameJava;
-        const QString cached=QStandardPaths::writableLocation(QStandardPaths::CacheLocation)+"/game-java/bin/java.exe";
-        if(QFileInfo::exists(cached))return cached;
-        if(QFileInfo::exists(bundledJava()))return bundledJava();
-        return gameJava;
+        if(QFileInfo(bundledJava()).isFile())return bundledJava();
+        return QDir(game->text()).filePath("java_vm/bin/java.exe");
     }
-
-#ifdef Q_OS_WIN
-    struct PreviewWindowSearch { DWORD pid; HWND result = nullptr; qint64 area = 0; };
-    static BOOL CALLBACK findPreviewWindow(HWND window, LPARAM parameter) {
-        auto *search=reinterpret_cast<PreviewWindowSearch*>(parameter);
-        DWORD pid=0;GetWindowThreadProcessId(window,&pid);
-        if(pid!=search->pid||!IsWindowVisible(window)||GetWindow(window,GW_OWNER))return TRUE;
-        RECT bounds{};if(!GetWindowRect(window,&bounds))return TRUE;
-        const qint64 area=qMax(0L,bounds.right-bounds.left)*qint64(qMax(0L,bounds.bottom-bounds.top));
-        if(area>search->area){search->area=area;search->result=window;}
-        return TRUE;
+    static void removeFileIfSet(const QString &path) {
+        if(!path.isEmpty())QFile::remove(path);
     }
-#endif
+    static void clearFormRows(QFormLayout *form) {
+        while(form->count()>0){
+            auto item=form->takeAt(0);
+            if(item&&item->widget())item->widget()->deleteLater();
+            delete item;
+        }
+    }
 
     QLineEdit *pathRow(QFormLayout *form, const QString &title, const QString &key,
                       bool directory, const QString &fallback = {}) {
@@ -104,6 +109,13 @@ class Studio : public QMainWindow {
         log->moveCursor(QTextCursor::End); log->insertPlainText(text);
         log->ensureCursorVisible();
         if(logFile.isOpen()){logFile.write(text.toUtf8()); logFile.flush();}
+    }
+    void setExportButtonsEnabled(bool enabled) {
+        for(auto button:exportButtons)button->setEnabled(enabled);
+    }
+    void reportAnimationMessage(const QString &message) {
+        status->setText(message);
+        append("[Animations] "+message+"\n");
     }
     static bool replaceFile(const QString &source,const QString &destination,QString &error) {
         QFile input(source);
@@ -159,8 +171,8 @@ class Studio : public QMainWindow {
         return {id,sceneNames.value(id),method};
     }
     static QString prefixFor(const QString &kind,const QString &source,const QString &gamePath,const QString &displayTitle={}) {
-        const QString identity=kind=="animation"?QFileInfo(gamePath).absoluteFilePath():QFileInfo(source).absoluteFilePath();
-        QString slug=kind=="animation"?"knight-animations":displayTitle.isEmpty()?QFileInfo(source).completeBaseName().toLower():displayTitle.toLower();
+        const QString identity=kind=="animation"?QFileInfo(gamePath).absoluteFilePath()+(source.isEmpty()?QString():"|"+source):QFileInfo(source).absoluteFilePath();
+        QString slug=kind=="animation"?(displayTitle.isEmpty()?"knight-animations":displayTitle.toLower()):displayTitle.isEmpty()?QFileInfo(source).completeBaseName().toLower():displayTitle.toLower();
         if(kind=="skybox")slug=QFileInfo(source).dir().dirName().toLower()+"-"+slug;
         slug.replace(QRegularExpression("[^a-z0-9]+"),"-");
         slug=slug.left(48);while(slug.endsWith('-'))slug.chop(1);
@@ -249,9 +261,9 @@ class Studio : public QMainWindow {
         }
         cleanMatchingLegacyScene();
         cleanPreviousPrefix();
-        resultPath=QDir(selectedOutput).filePath(exportPrefix+".blend");
+        resultPath=QDir(selectedOutput).filePath(exportPrefix+(mode=="recipes"?".recipes.json":".blend"));
         if(!ueResultPath.isEmpty())ueResultPath=QDir(selectedOutput).filePath(exportPrefix+".ue.blend");
-        bundlePath=QDir(selectedOutput).filePath(exportPrefix+"."+(mode=="animation"?"knight-animations.json":"scene.json"));
+        bundlePath=QDir(selectedOutput).filePath(exportPrefix+"."+(mode=="recipes"?"recipes.json":mode=="animation"?"knight-animations.json":"scene.json"));
         append(QString("Updated %1 named export files in %2\n").arg(published.size()).arg(selectedOutput));
         return true;
     }
@@ -264,8 +276,8 @@ class Studio : public QMainWindow {
             append("Previous completed export files remain available.\n");
         }
         append("\n"+message+"\n"); pending.clear(); busy=false;
-        status->setText(message); run->setEnabled(true); cancel->setEnabled(false);
-        tabs->setEnabled(true); progress->setRange(0,1); progress->setValue(success?1:0);
+        status->setText(message); setExportButtonsEnabled(true); cancel->setEnabled(false);
+        tabs->setEnabled(true); progress->setRange(0,1); progress->setValue(success?1:0);progress->setFormat("%p%");
         openResult->setEnabled(success); logFile.close();
         clearStage();
         if(openModelInBlender){
@@ -278,7 +290,12 @@ class Studio : public QMainWindow {
     void next() {
         if(cancelled){finish(false,"Cancelled. The selected folder remains available for retry.");return;}
         if(pending.isEmpty()) {
-            if(!QFileInfo::exists(resultPath)){finish(false,"Backend exited without the expected .blend file.");return;}
+            if(!QFileInfo::exists(resultPath)){finish(false,mode=="recipes"?"Backend exited without recipes.json.":"Backend exited without the expected .blend file.");return;}
+            if(mode=="recipes"){
+                QString error;
+                if(!publish(error)){finish(false,"Recipe export could not replace the selected files: "+error);return;}
+                finish(true,"Export complete — "+resultPath);return;
+            }
             if(!ueResultPath.isEmpty()&&!QFileInfo::exists(ueResultPath)){
                 finish(false,"Retargeting exited without the expected UE .blend file.");return;
             }
@@ -288,6 +305,11 @@ class Studio : public QMainWindow {
                 auto doc=QJsonDocument::fromJson(report.readAll()).object();
                 warnings=doc.value(mode=="animation"?"skipped":"issues").toArray().size();
                 report.close();
+            }
+            if(selectedAnimationAttached){
+                QFile modelReport(QDir(stagingPath).filePath("model/scene-report.json"));
+                if(modelReport.open(QIODevice::ReadOnly))
+                    warnings+=QJsonDocument::fromJson(modelReport.readAll()).object().value("issues").toArray().size();
             }
             QString error;
             if(!publish(error)){finish(false,"Export could not replace the selected files: "+error);return;}
@@ -325,7 +347,7 @@ class Studio : public QMainWindow {
     }
     QWidget *sourcePage(const QString &help, QListWidget *&list, bool sky) {
         auto page=new QWidget;auto layout=new QVBoxLayout(page);
-        auto label=new QLabel(help);label->setWordWrap(true);layout->addWidget(label);
+        layout->setContentsMargins(6,6,6,6);layout->setSpacing(4);
         auto filter=new QLineEdit;filter->setPlaceholderText("Filter by file or level name…");layout->addWidget(filter);
         list=new QListWidget;layout->addWidget(list,1);
         auto reload=new QPushButton(sky?"Scan game skyboxes":"Scan archive folder");layout->addWidget(reload);
@@ -333,6 +355,7 @@ class Studio : public QMainWindow {
         connect(reload,&QPushButton::clicked,this,[=]{populate(target,sky?QDir(game->text()).filePath("rsrc/world/skybox"):archive->text(),sky);});
         connect(filter,&QLineEdit::textChanged,this,[target](const QString &s){for(int i=0;i<target->count();i++)target->item(i)->setHidden(!target->item(i)->text().contains(s,Qt::CaseInsensitive));});
         auto choose=new QPushButton("Choose source file…");layout->addWidget(choose);
+        auto label=new QLabel(help);label->setWordWrap(true);layout->addWidget(label);
         connect(choose,&QPushButton::clicked,this,[=]{
             auto path=QFileDialog::getOpenFileName(this,"Select source",sky?QDir(game->text()).filePath("rsrc/world/skybox"):archive->text());
             if(!path.isEmpty()){
@@ -352,7 +375,7 @@ class Studio : public QMainWindow {
     }
     void showModelInfo(const QJsonObject &info) {
         modelHierarchy->clear();modelProperties->clear();modelChoiceEditors.clear();
-        while(auto item=modelChoices->takeAt(0)){if(item->widget())item->widget()->deleteLater();delete item;}
+        clearFormRows(modelChoices);
         modelSummary->setText(QString("%1  ·  %2 bytes\n%3")
             .arg(info.value("implementation").toString()).arg(info.value("bytes").toInteger())
             .arg(info.value("relativePath").toString()));
@@ -386,12 +409,14 @@ class Studio : public QMainWindow {
                 modelChoices->addRow(name,editor);modelChoiceEditors.insert(name,editor);
             }
         }
+        modelChoicesBox->setVisible(!modelChoiceEditors.isEmpty());
     }
     void inspectModel(const QString &source) {
         if(inspectProcess){inspectProcess->kill();inspectProcess->deleteLater();inspectProcess=nullptr;}
         modelHierarchy->clear();modelProperties->clear();modelVariant->clear();modelVariant->setEnabled(false);
         modelChoiceEditors.clear();
-        while(auto item=modelChoices->takeAt(0)){if(item->widget())item->widget()->deleteLater();delete item;}
+        clearFormRows(modelChoices);
+        modelChoicesBox->hide();
         modelSummary->setText(source.isEmpty()?"Choose a model .dat file.":"Reading model structure…");
         if(source.isEmpty())return;
         const QString runtime=javaExecutable();
@@ -418,76 +443,125 @@ class Studio : public QMainWindow {
         inspect->start();
     }
     void clearPreviewWindow() {
-#ifdef Q_OS_WIN
-        if(previewThumbnail){DwmUnregisterThumbnail(previewThumbnail);previewThumbnail=nullptr;}
-        previewSourceWindow=nullptr;
-#endif
-        if(previewOverlay){previewOverlay->hide();previewOverlay->deleteLater();previewOverlay=nullptr;}
-        if(previewPlaceholder)previewPlaceholder->show();
+        previewImage=QImage();previewFrameModified=QDateTime();
+        if(activePreview){activePreview->setPixmap(QPixmap());activePreview->setText("Preview closed.");}
     }
-    void updatePreviewThumbnail() {
-#ifdef Q_OS_WIN
-        if(!previewThumbnail||!previewHost||!previewOverlay)return;
-        const bool visible=previewHost->isVisible()&&isVisible()&&!isMinimized()&&tabs&&tabs->currentIndex()==1;
-        previewOverlay->setVisible(visible);if(!visible)return;
-        const QPoint global=previewHost->mapToGlobal(QPoint(0,0));
-        previewOverlay->setGeometry(global.x(),global.y(),previewHost->width(),previewHost->height());
-        const qreal scale=previewOverlay->devicePixelRatioF();
-        const LONG width=qMax(1,LONG(previewHost->width()*scale)),height=qMax(1,LONG(previewHost->height()*scale));
-        if(previewSourceWindow)SetWindowPos(previewSourceWindow,HWND_BOTTOM,-32000,-32000,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
-        SIZE sourceSize{width,height};DwmQueryThumbnailSourceSize(previewThumbnail,&sourceSize);
-        LONG targetWidth=width,targetHeight=height,left=0,top=0;
-        if(sourceSize.cx>0&&sourceSize.cy>0){
-            const double sourceAspect=double(sourceSize.cx)/sourceSize.cy,targetAspect=double(width)/height;
-            if(sourceAspect>targetAspect){targetHeight=LONG(width/sourceAspect);top=(height-targetHeight)/2;}
-            else {targetWidth=LONG(height*sourceAspect);left=(width-targetWidth)/2;}
-        }
-        DWM_THUMBNAIL_PROPERTIES properties{};properties.dwFlags=DWM_TNP_RECTDESTINATION|DWM_TNP_VISIBLE|DWM_TNP_OPACITY|DWM_TNP_SOURCECLIENTAREAONLY;
-        properties.rcDestination={left,top,left+targetWidth,top+targetHeight};
-        properties.fVisible=TRUE;properties.opacity=255;properties.fSourceClientAreaOnly=TRUE;
-        DwmUpdateThumbnailProperties(previewThumbnail,&properties);
-#endif
+    void updatePreviewImage() {
+        if(previewImage.isNull()||!activePreview)return;
+        const QSize size=activePreview->contentsRect().size();
+        if(size.width()<1||size.height()<1)return;
+        activePreview->setPixmap(QPixmap::fromImage(previewImage).scaled(size,Qt::KeepAspectRatio,Qt::FastTransformation));
     }
-    void attachPreviewWindow(int attempts=0) {
-        if(!previewProcess||previewProcess->state()==QProcess::NotRunning)return;
-#ifdef Q_OS_WIN
-        if(previewThumbnail)return;
-        PreviewWindowSearch search{DWORD(previewProcess->processId())};
-        EnumWindows(findPreviewWindow,reinterpret_cast<LPARAM>(&search));
-        if(search.result&&search.area>=120000){
-            previewSourceWindow=search.result;
-            previewOverlay=new QWidget(this,Qt::Tool|Qt::FramelessWindowHint);
-            previewOverlay->setAttribute(Qt::WA_ShowWithoutActivating);previewOverlay->setAttribute(Qt::WA_TransparentForMouseEvents);
-            previewOverlay->setWindowFlag(Qt::WindowDoesNotAcceptFocus);previewOverlay->setStyleSheet("background:#202020;");
-            previewOverlay->show();
-            if(SUCCEEDED(DwmRegisterThumbnail(HWND(previewOverlay->winId()),previewSourceWindow,&previewThumbnail))){
-                previewPlaceholder->hide();updatePreviewThumbnail();
-                status->setText("Model preview ready. Double-click another model to update it live.");
-                return;
-            }
-            previewOverlay->deleteLater();previewOverlay=nullptr;
-        }
-#endif
-        if(attempts<240)QTimer::singleShot(250,this,[this,attempts]{attachPreviewWindow(attempts+1);});
-        else status->setText("SpiralView started but its preview window could not be attached. Check the preview log.");
+    void pollPreviewFrame() {
+        if(previewFramePath.isEmpty()||!activePreview)return;
+        QFileInfo info(previewFramePath);
+        if(!info.isFile()||info.lastModified()==previewFrameModified)return;
+        QImage frame;
+        if(animationPreviewActive){
+            QFile file(previewFramePath);
+            if(!file.open(QIODevice::ReadOnly))return;
+            const QByteArray bytes=file.readAll();
+            if(bytes.size()<12||bytes.left(4)!="TRS4")return;
+            const int width=int(qFromLittleEndian<quint32>(reinterpret_cast<const uchar*>(bytes.constData()+4)));
+            const int height=int(qFromLittleEndian<quint32>(reinterpret_cast<const uchar*>(bytes.constData()+8)));
+            if(width<1||height<1||width>4096||height>4096||bytes.size()!=12+width*height*4)return;
+            frame=QImage(reinterpret_cast<const uchar*>(bytes.constData()+12),width,height,width*4,QImage::Format_ARGB32).copy();
+        }else frame=QImage(previewFramePath);
+        if(frame.isNull())return;
+        previewImage=frame;previewFrameModified=info.lastModified();
+        activePreview->setText(QString());
+        updatePreviewImage();
     }
     void stopPreview() {
-        if(!previewProcess){clearPreviewWindow();QFile::remove(previewControlPath);previewControlPath.clear();return;}
+        if(!previewProcess){clearPreviewWindow();removeFileIfSet(previewControlPath);removeFileIfSet(previewStatusPath);removeFileIfSet(previewFramePath);previewControlPath.clear();previewStatusPath.clear();previewFramePath.clear();if(progress&&!busy){progress->setRange(0,1);progress->setValue(0);progress->setFormat("%p%");}return;}
+        previewClosing=true;
         status->setText("Closing SpiralView preview…");
         previewProcess->terminate();
         QTimer::singleShot(1500,previewProcess,[process=previewProcess]{if(process->state()!=QProcess::NotRunning)process->kill();});
     }
-    bool writePreviewControl(const QString &source) {
+    bool writePreviewControl(const QString &source,const QString &clip={}) {
         if(previewControlPath.isEmpty())return false;
+        const quint64 nextId=previewRequestId+1;
         QSaveFile file(previewControlPath);
-        if(!file.open(QIODevice::WriteOnly|QIODevice::Text)||file.write(source.toUtf8())<0||!file.commit())return false;
+        const QByteArray request=QByteArray::number(nextId)+'\n'+source.toUtf8()+'\n'+clip.toUtf8()+'\n';
+        if(!file.open(QIODevice::WriteOnly|QIODevice::Text)||file.write(request)!=request.size()||!file.commit())return false;
+        removeFileIfSet(previewFramePath);
+        previewRequestId=nextId;
+        previewFramePath=previewFrameBase+"-"+QString::number(nextId)+(clip.isEmpty()?".png":".raw");
+        previewImage=QImage();previewFrameModified=QDateTime();
+        if(activePreview){activePreview->setPixmap(QPixmap());activePreview->setText("Loading "+(clip.isEmpty()?QFileInfo(source).fileName():clip)+"…");}
+        previewRequestName=clip.isEmpty()?QFileInfo(source).fileName():clip;
+        previewStage="QUEUED";previewDetail="Waiting for renderer";previewRendererMs=0;previewElapsed.start();lastPreviewLoggedStage.clear();
+        if(progress&&!busy){progress->setRange(0,100);progress->setValue(10);progress->setFormat(animationPreviewActive?"Animation preview loading — %p%":"Model preview loading — %p%");}
+        if(previewPollTimer){previewPollTimer->setInterval(clip.isEmpty()?150:16);previewPollTimer->start();}
+        updatePreviewFeedback();
         return true;
     }
-    void previewModel() {
-        const QString source=selection(models),runtime=javaExecutable();
-        if(source.isEmpty()){status->setText("Choose a model to preview.");return;}
+    void updatePreviewFeedback() {
+        if(!previewElapsed.isValid())return;
+        const qint64 elapsed=previewElapsed.elapsed()/1000;
+        QString message;
+        if(previewStage=="RENDERED"&&previewImage.isNull()&&elapsed>=5)
+            message="Renderer completed, but no preview frame arrived. Check viewer.log and the preview log.";
+        else if(previewStage=="RENDERED"){
+            message=QString("Rendered %1 in %2 ms. Live preview active.").arg(previewRequestName).arg(previewRendererMs);
+            QString displayedDetail=previewDetail;
+            displayedDetail.remove(QRegularExpression("\\s*\\(60 fps target\\)"));
+            if(animationPreviewActive&&displayedDetail.contains("fps"))message+=" "+displayedDetail;
+        }
+        else if(previewStage=="ERROR")message=QString("Preview failed for %1 after %2 s: %3. See spiralview-preview.log.")
+            .arg(previewRequestName).arg(elapsed).arg(previewDetail);
+        else if(previewStage=="EMPTY")message=QString("No visible geometry for %1 after %2 s. See spiralview-preview.log.")
+            .arg(previewRequestName).arg(elapsed);
+        else {
+            const QString stage=previewStage=="CONFIGURED"?"waiting for first rendered frame":
+                previewStage=="LOADING"?"resolving model configuration":"waiting for renderer";
+            message=QString("Loading %1 — %2 (%3 s elapsed).")
+                .arg(previewRequestName,stage).arg(elapsed);
+            if(elapsed>=30)message+=" Still waiting; the preview log records the current stage.";
+        }
+        if(activePreviewState)activePreviewState->setText(message);
+        if(progress&&!busy){
+            int value=10;
+            if(previewStage=="LOADING")value=40;
+            else if(previewStage=="CONFIGURED")value=70;
+            else if(previewStage=="RENDERED"||previewStage=="ERROR"||previewStage=="EMPTY")value=100;
+            const QString kind=animationPreviewActive?"Animation":"Model";
+            progress->setRange(0,100);progress->setValue(value);progress->setFormat(previewStage=="RENDERED"?kind+" preview ready — %p%":kind+" preview loading — %p%");
+            if(previewStage!=lastPreviewLoggedStage){append("["+kind+" preview] "+message+"\n");lastPreviewLoggedStage=previewStage;}
+        }
+        if(tabs&&tabs->currentIndex()==(animationPreviewActive?0:1))status->setText(message);
+    }
+    void pollPreviewStatus() {
+        if(previewStatusPath.isEmpty()||previewRequestId==0)return;
+        QFile file(previewStatusPath);
+        if(file.open(QIODevice::ReadOnly|QIODevice::Text)){
+            const QList<QByteArray> lines=file.readAll().split('\n');
+            if(lines.size()>=4){
+                bool idOk=false,msOk=false;
+                const quint64 id=lines[0].trimmed().toULongLong(&idOk);
+                const qint64 ms=lines[2].trimmed().toLongLong(&msOk);
+                if(idOk&&msOk&&id==previewRequestId){
+                    const QString stage=QString::fromUtf8(lines[1].trimmed());
+                    const QString detail=QString::fromUtf8(lines[3].trimmed());
+                    if(stage!=previewStage||ms!=previewRendererMs||detail!=previewDetail){
+                        previewStage=stage;previewRendererMs=ms;
+                        previewDetail=detail;
+                    }
+                }
+            }
+        }
+        pollPreviewFrame();
+        updatePreviewFeedback();
+        if(previewStage=="ERROR"||previewStage=="EMPTY"){
+            if(previewPollTimer)previewPollTimer->stop();
+        }
+    }
+    void previewSource(const QString &source,const QString &clip) {
+        const QString runtime=javaExecutable();
+        if(source.isEmpty()){status->setText("Select a model in the Models tab first.");return;}
         if(previewProcess){
-            if(writePreviewControl(source))status->setText("Loading "+QFileInfo(source).fileName()+" in the live preview…");
+            if(writePreviewControl(source,clip))status->setText("Loading "+(clip.isEmpty()?QFileInfo(source).fileName():clip)+" in the live preview…");
             else status->setText("Could not update the preview control file.");
             return;
         }
@@ -512,62 +586,176 @@ class Studio : public QMainWindow {
         const QString previewCache=QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
         QDir().mkpath(previewCache);
         previewControlPath=QDir(previewCache).filePath("model-preview-"+QUuid::createUuid().toString(QUuid::WithoutBraces)+".txt");
-        if(!writePreviewControl(source)){status->setText("Could not create the preview control file.");previewControlPath.clear();return;}
+        previewStatusPath=previewControlPath+".status";
+        previewFrameBase=previewStatusPath+".frame";
+        if(!writePreviewControl(source,clip)){status->setText("Could not create the preview control file.");previewControlPath.clear();previewStatusPath.clear();previewFrameBase.clear();return;}
         QStringList args={"-Xms512m","-Xmx2G","-Xshare:off","-Dcom.threerings.getdown=false","-Dorg.lwjgl.util.NoChecks=true",
             "-Dsun.java2d.d3d=false","-XX:-CreateCoredumpOnCrash","-XX:+SuppressFatalErrorMessage",
             "--add-opens=java.base/java.lang=ALL-UNNAMED","--add-opens=java.base/java.util=ALL-UNNAMED",
             "--enable-native-access=ALL-UNNAMED","-Dappdir="+QDir::fromNativeSeparators(game->text())+"/",
             "-Dresource_dir="+QDir(game->text()).filePath("rsrc"),"-Djava.library.path="+QDir(game->text()).filePath("native"),
-            "-classpath",classpath.join(QDir::listSeparator()),"com.torusxo.trs.TrsModelPreview",modelArgument,previewControlPath};
+            "-classpath",classpath.join(QDir::listSeparator()),"com.torusxo.trs.TrsModelPreview",modelArgument,previewControlPath,previewStatusPath,previewFrameBase};
         QDir().mkpath(output->text());
         const QString previewLog=QDir(output->text()).filePath("spiralview-preview.log");
-        auto viewerProcess=new QProcess(this);previewProcess=viewerProcess;
+        auto viewerProcess=new QProcess(this);previewProcess=viewerProcess;previewClosing=false;
         viewerProcess->setWorkingDirectory(game->text());viewerProcess->setProcessChannelMode(QProcess::MergedChannels);
         viewerProcess->setStandardOutputFile(previewLog,QIODevice::Truncate);
-        connect(viewerProcess,&QProcess::started,this,[this]{QTimer::singleShot(750,this,[this]{attachPreviewWindow();});});
         connect(viewerProcess,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this,viewerProcess,previewLog](int code,QProcess::ExitStatus){
             if(previewProcess==viewerProcess)previewProcess=nullptr;
-            clearPreviewWindow();QFile::remove(previewControlPath);previewControlPath.clear();viewerProcess->deleteLater();
-            status->setText(code?"SpiralView exited with an error. See "+previewLog+" and the game's viewer.log.":"SpiralView preview closed.");
+            clearPreviewWindow();removeFileIfSet(previewControlPath);removeFileIfSet(previewStatusPath);removeFileIfSet(previewFramePath);
+            previewControlPath.clear();previewStatusPath.clear();previewFrameBase.clear();previewFramePath.clear();if(previewPollTimer)previewPollTimer->stop();viewerProcess->deleteLater();
+            const bool failed=code&&!previewClosing;
+            if(activePreviewState)activePreviewState->setText(failed?"Preview renderer exited with an error; check the preview log.":"Preview closed.");
+            status->setText(failed?"SpiralView exited with an error. See "+previewLog+" and the game's viewer.log.":"SpiralView preview closed.");
+            append(QString("[%1 preview] %2\n").arg(animationPreviewActive?"Animation":"Model",failed?"Renderer exited with an error.":"Preview closed."));
+            if(progress&&!busy){progress->setRange(0,1);progress->setValue(failed?0:1);progress->setFormat("%p%");}
+            previewClosing=false;
         });
         connect(viewerProcess,&QProcess::errorOccurred,this,[this,viewerProcess,previewLog](QProcess::ProcessError error){
-            if(error==QProcess::FailedToStart){if(previewProcess==viewerProcess)previewProcess=nullptr;clearPreviewWindow();QFile::remove(previewControlPath);previewControlPath.clear();status->setText("Could not start SpiralView. See "+previewLog);viewerProcess->deleteLater();}
+            if(error==QProcess::FailedToStart){if(previewProcess==viewerProcess)previewProcess=nullptr;clearPreviewWindow();removeFileIfSet(previewControlPath);removeFileIfSet(previewStatusPath);removeFileIfSet(previewFramePath);previewControlPath.clear();previewStatusPath.clear();previewFrameBase.clear();previewFramePath.clear();if(previewPollTimer)previewPollTimer->stop();if(activePreviewState)activePreviewState->setText("Could not start preview renderer.");status->setText("Could not start SpiralView. See "+previewLog);viewerProcess->deleteLater();}
         });
         viewerProcess->start(runtime,args);
         status->setText("Starting the background model renderer…");
     }
+    void previewModel() {
+        activePreview=previewPlaceholder;activePreviewState=nullptr;animationPreviewActive=false;
+        previewSource(selection(models),{});
+    }
+    void previewAnimation() {
+        const QString clip=selection(animations);
+        if(clip.isEmpty()){reportAnimationMessage("Select an animation in the Knight animations list.");return;}
+        if(selection(models).isEmpty()){reportAnimationMessage("Select a model in the Models tab to preview this animation.");return;}
+        activePreview=animationPreview;activePreviewState=nullptr;animationPreviewActive=true;
+        previewSource(selection(models),clip);
+    }
+    void scanAnimations() {
+        if(catalogProcess){catalogProcess->kill();catalogProcess->deleteLater();catalogProcess=nullptr;}
+        animations->clear();
+        const QString rsrc=QDir(game->text()).filePath("rsrc");
+        if(!QFileInfo::exists(rsrc+"/character/pc/model.dat")){
+            reportAnimationMessage("Choose a Spiral Knights installation to list animations.");return;
+        }
+        const QString runtime=javaExecutable();
+        if(!QFileInfo(runtime).isFile()||!QFileInfo(backend("trs-export.jar")).isFile()){
+            reportAnimationMessage("The animation catalog needs the packaged Java backend.");return;
+        }
+        reportAnimationMessage("Reading stored animations…");
+        auto catalog=new QProcess(this);catalogProcess=catalog;
+        catalog->setProcessChannelMode(QProcess::MergedChannels);
+        catalog->setProgram(runtime);
+        catalog->setArguments({"-Xshare:off","-cp",backend("trs-export.jar")+QDir::listSeparator()+QDir(game->text()).filePath("code/*"),"AnimationCatalog",rsrc});
+        connect(catalog,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this,catalog](int code,QProcess::ExitStatus state){
+            const QByteArray output=catalog->readAllStandardOutput();
+            if(catalogProcess!=catalog){catalog->deleteLater();return;}
+            catalogProcess=nullptr;catalog->deleteLater();
+            const QByteArray marker="TRS_ANIMATION_CATALOG:";
+            const int start=output.lastIndexOf(marker);
+            if(code||state!=QProcess::NormalExit||start<0){reportAnimationMessage("Could not read animations: "+QString::fromLocal8Bit(output.right(240)).trimmed());return;}
+            QJsonParseError error;
+            const QJsonDocument doc=QJsonDocument::fromJson(output.mid(start+marker.size()).split('\n').first().trimmed(),&error);
+            if(error.error!=QJsonParseError::NoError||!doc.isArray()){reportAnimationMessage("Animation catalog returned invalid data.");return;}
+            for(const QJsonValue &value:doc.array()){
+                const QString name=value.toString();auto item=new QListWidgetItem(name,animations);item->setData(Qt::UserRole,name);
+            }
+            reportAnimationMessage(QString("%1 stored animations available. Select one to preview.").arg(animations->count()));
+        });
+        connect(catalog,&QProcess::errorOccurred,this,[this,catalog](QProcess::ProcessError e){
+            if(e==QProcess::FailedToStart&&catalogProcess==catalog){catalogProcess=nullptr;reportAnimationMessage("Could not start the animation catalog: "+catalog->errorString());catalog->deleteLater();}
+        });
+        catalog->start();
+    }
+    QWidget *animationPage() {
+        auto page=new QWidget;auto layout=new QVBoxLayout(page);
+        layout->setContentsMargins(6,6,6,6);layout->setSpacing(4);
+        auto row=new QHBoxLayout;layout->addLayout(row,1);
+        auto left=new QVBoxLayout;row->addLayout(left,1);
+        auto filter=new QLineEdit;filter->setPlaceholderText("Filter animations…");left->addWidget(filter);
+        animations=new QListWidget;left->addWidget(animations,1);
+        auto scan=new QPushButton("Scan game animations");left->addWidget(scan);
+        auto selectionHint=new QLabel("Select a model in Models, then select an animation here. Attached exports keep the original SK skeleton names.");
+        selectionHint->setWordWrap(true);left->addWidget(selectionHint);
+        auto right=new QVBoxLayout;row->addLayout(right,2);
+        animationPreview=new QLabel("Select a model in Models, then choose and preview an animation.");
+        animationPreview->setMinimumHeight(240);animationPreview->setAlignment(Qt::AlignCenter);animationPreview->setWordWrap(true);
+        animationPreview->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
+        animationPreview->setStyleSheet("QLabel{border:1px solid palette(mid);border-radius:4px;background:palette(base);color:palette(text);}");
+        right->addWidget(animationPreview,1);
+        auto previewControls=new QGridLayout;previewControls->setContentsMargins(0,0,0,0);previewControls->setHorizontalSpacing(6);previewControls->setVerticalSpacing(4);
+        auto play=new QPushButton("Preview selected animation");previewControls->addWidget(play,0,0);
+        auto close=new QPushButton("Close preview");previewControls->addWidget(close,1,0);
+        attachModel=new QCheckBox("Attach selected model in Blender export");previewControls->addWidget(attachModel,0,1);
+        fbx=new QCheckBox("Also export FBX clips");previewControls->addWidget(fbx,1,1);
+        previewControls->setColumnStretch(0,1);previewControls->setColumnStretch(1,1);right->addLayout(previewControls);
+        ueNames=new QCheckBox("Rename source rig to anatomical UE names (without attached model)");right->addWidget(ueNames);
+        auto ueForm=new QFormLayout;
+        ueCharacter=pathRow(ueForm,"Rigged UE character .blend","ue-character",false);
+        ueCharacter->setPlaceholderText("Optional: retarget onto this model's existing 88-bone armature");right->addLayout(ueForm);
+        auto ueHint=new QLabel("UE retargeting is separate. Attached-model exports use the selected SK model and its original skeleton.");
+        ueHint->setWordWrap(true);right->addWidget(ueHint);
+        connect(filter,&QLineEdit::textChanged,this,[this](const QString &s){for(int i=0;i<animations->count();i++)animations->item(i)->setHidden(!animations->item(i)->text().contains(s,Qt::CaseInsensitive));});
+        connect(scan,&QPushButton::clicked,this,[this]{scanAnimations();});
+        connect(animations,&QListWidget::itemDoubleClicked,this,[this](QListWidgetItem*){previewAnimation();});
+        connect(play,&QPushButton::clicked,this,[this]{previewAnimation();});
+        connect(close,&QPushButton::clicked,this,[this]{stopPreview();});
+        connect(attachModel,&QCheckBox::toggled,this,[this,ueForm,ueHint](bool checked){
+            ueNames->setEnabled(!checked);
+            ueCharacter->parentWidget()->setEnabled(!checked);
+            ueNames->setVisible(!checked);
+            ueForm->setRowVisible(ueCharacter->parentWidget(),!checked);
+            ueHint->setVisible(!checked);
+            if(checked)ueNames->setChecked(false);
+        });
+        attachModel->setChecked(true);
+        return page;
+    }
     QWidget *modelPage() {
         auto page=new QWidget;auto row=new QHBoxLayout(page);
-        auto left=new QWidget;auto leftLayout=new QVBoxLayout(left);
+        row->setContentsMargins(6,6,6,6);row->setSpacing(4);
+        auto leftLayout=new QVBoxLayout;leftLayout->setContentsMargins(0,0,0,0);leftLayout->setSpacing(4);
         auto filter=new QLineEdit;filter->setPlaceholderText("Filter model paths…");leftLayout->addWidget(filter);
         models=new QListWidget;leftLayout->addWidget(models,1);
         auto scan=new QPushButton("Scan game models");leftLayout->addWidget(scan);
         auto choose=new QPushButton("Choose model .dat…");leftLayout->addWidget(choose);
-        row->addWidget(left,1);
-        auto right=new QWidget;auto details=new QVBoxLayout(right);
-        modelSummary=new QLabel("Choose a model .dat file.");modelSummary->setWordWrap(true);details->addWidget(modelSummary);
-        auto previewButtons=new QHBoxLayout;
-        auto preview=new QPushButton("Preview in SpiralView");previewButtons->addWidget(preview);
-        auto closePreview=new QPushButton("Close preview");previewButtons->addWidget(closePreview);
-        details->addLayout(previewButtons);
-        auto blenderPreview=new QPushButton("Preview in Blender");details->addWidget(blenderPreview);
-        previewHost=new QWidget;previewHost->setMinimumHeight(300);previewHost->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
+        modelSummary=new QLabel("Choose a model .dat file. Double-click a model to preview it.");modelSummary->setWordWrap(true);leftLayout->addWidget(modelSummary);
+        row->addLayout(leftLayout,1);
+        auto details=new QVBoxLayout;details->setContentsMargins(0,0,0,0);details->setSpacing(4);
+        previewPollTimer=new QTimer(this);previewPollTimer->setInterval(150);
+        connect(previewPollTimer,&QTimer::timeout,this,[this]{pollPreviewStatus();});
+        previewHost=new QWidget;previewHost->setMinimumHeight(240);previewHost->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
         auto previewLayout=new QVBoxLayout(previewHost);previewLayout->setContentsMargins(0,0,0,0);
         previewPlaceholder=new QLabel("Select a model and click Preview in SpiralView.\nDouble-click another model to switch the live preview.");
         previewPlaceholder->setAlignment(Qt::AlignCenter);previewPlaceholder->setWordWrap(true);
         previewPlaceholder->setStyleSheet("QLabel{border:1px solid palette(mid);border-radius:4px;background:palette(base);color:palette(text);}");
-        previewLayout->addWidget(previewPlaceholder);details->addWidget(previewHost,3);
-        auto variantRow=new QFormLayout;modelVariant=new QComboBox;modelVariant->setEnabled(false);variantRow->addRow("Static-set variant",modelVariant);details->addLayout(variantRow);
-        glb=new QCheckBox("Also export a single .glb model");glb->setChecked(true);details->addWidget(glb);
-        auto choicesBox=new QGroupBox("Choice parameters");modelChoices=new QFormLayout(choicesBox);details->addWidget(choicesBox);
-        details->addWidget(new QLabel("Model hierarchy"));modelHierarchy=new QTreeWidget;modelHierarchy->setHeaderLabels({"Part","Kind","Vertices"});details->addWidget(modelHierarchy,1);
-        details->addWidget(new QLabel("Source parameters"));modelProperties=new QTreeWidget;modelProperties->setHeaderLabels({"Parameter","Kind","Options"});details->addWidget(modelProperties,1);
-        row->addWidget(right,2);
+        previewLayout->addWidget(previewPlaceholder);details->addWidget(previewHost,1);
+        auto previewButtons=new QGridLayout;previewButtons->setContentsMargins(0,0,0,0);previewButtons->setHorizontalSpacing(6);previewButtons->setVerticalSpacing(4);
+        auto preview=new QPushButton("Preview selected model");previewButtons->addWidget(preview,0,0);
+        auto closePreview=new QPushButton("Close preview");previewButtons->addWidget(closePreview,1,0);
+        auto blenderPreview=new QPushButton("Export and open model in Blender");previewButtons->addWidget(blenderPreview,0,1);
+        glb=new QCheckBox("Also export a single .glb model");glb->setChecked(true);previewButtons->addWidget(glb,1,1);
+        previewButtons->setColumnStretch(0,1);previewButtons->setColumnStretch(1,1);details->addLayout(previewButtons);
+        auto modelDetailsToggle=new QToolButton;modelDetailsToggle->setText("Model details");modelDetailsToggle->setCheckable(true);
+        modelDetailsToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);modelDetailsToggle->setArrowType(Qt::RightArrow);
+        modelDetailsToggle->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);modelDetailsToggle->setMinimumHeight(preview->sizeHint().height());details->addWidget(modelDetailsToggle);
+        auto inspectionPanel=new QWidget;auto inspectionLayout=new QVBoxLayout(inspectionPanel);inspectionLayout->setContentsMargins(0,0,0,0);
+        auto variantRow=new QFormLayout;modelVariant=new QComboBox;modelVariant->setEnabled(false);variantRow->addRow("Static-set variant",modelVariant);inspectionLayout->addLayout(variantRow);
+        modelChoicesBox=new QGroupBox("Choice parameters");modelChoices=new QFormLayout(modelChoicesBox);modelChoicesBox->hide();inspectionLayout->addWidget(modelChoicesBox);
+        auto inspectionRow=new QHBoxLayout;
+        auto hierarchyColumn=new QVBoxLayout;hierarchyColumn->addWidget(new QLabel("Model hierarchy"));
+        modelHierarchy=new QTreeWidget;modelHierarchy->setHeaderLabels({"Part","Kind","Vertices"});modelHierarchy->setMinimumHeight(110);hierarchyColumn->addWidget(modelHierarchy,1);
+        auto propertiesColumn=new QVBoxLayout;propertiesColumn->addWidget(new QLabel("Source parameters"));
+        modelProperties=new QTreeWidget;modelProperties->setHeaderLabels({"Parameter","Kind","Options"});modelProperties->setMinimumHeight(110);propertiesColumn->addWidget(modelProperties,1);
+        inspectionRow->addLayout(hierarchyColumn,1);inspectionRow->addLayout(propertiesColumn,1);inspectionLayout->addLayout(inspectionRow,1);details->addWidget(inspectionPanel);
+        const bool modelDetailsExpanded=settings.value("model-details-expanded",false).toBool();
+        modelDetailsToggle->setChecked(modelDetailsExpanded);modelDetailsToggle->setArrowType(modelDetailsExpanded?Qt::DownArrow:Qt::RightArrow);inspectionPanel->setVisible(modelDetailsExpanded);
+        connect(modelDetailsToggle,&QToolButton::toggled,this,[this,modelDetailsToggle,inspectionPanel](bool expanded){
+            modelDetailsToggle->setArrowType(expanded?Qt::DownArrow:Qt::RightArrow);inspectionPanel->setVisible(expanded);settings.setValue("model-details-expanded",expanded);
+        });
+        row->addLayout(details,2);
         connect(scan,&QPushButton::clicked,this,[this]{
             models->clear();const QString root=QDir(game->text()).filePath("rsrc");QDirIterator it(root,{"*.dat"},QDir::Files,QDirIterator::Subdirectories);
             while(it.hasNext()){const QString path=it.next();const QString name=QDir(root).relativeFilePath(path);
                 auto item=new QListWidgetItem(name,models);item->setData(Qt::UserRole,path);}
-            status->setText(QString("%1 .dat files found. Select a model to inspect.").arg(models->count()));
+            const QString message=QString("%1 .dat files found. Select a model to inspect.").arg(models->count());status->setText(message);append("[Models] "+message+"\n");
         });
         connect(filter,&QLineEdit::textChanged,this,[this](const QString &text){for(int i=0;i<models->count();i++)models->item(i)->setHidden(!models->item(i)->text().contains(text,Qt::CaseInsensitive));});
         connect(choose,&QPushButton::clicked,this,[this]{
@@ -587,69 +775,97 @@ class Studio : public QMainWindow {
         return page;
     }
 protected:
-    void moveEvent(QMoveEvent *event) override {
-        QMainWindow::moveEvent(event);QTimer::singleShot(0,this,[this]{updatePreviewThumbnail();});
-    }
     void resizeEvent(QResizeEvent *event) override {
-        QMainWindow::resizeEvent(event);QTimer::singleShot(0,this,[this]{updatePreviewThumbnail();});
-    }
-    void changeEvent(QEvent *event) override {
-        QMainWindow::changeEvent(event);
-        if(event->type()==QEvent::WindowStateChange)QTimer::singleShot(0,this,[this]{updatePreviewThumbnail();});
+        QMainWindow::resizeEvent(event);QTimer::singleShot(0,this,[this]{updatePreviewImage();});
     }
     void closeEvent(QCloseEvent *event) override {
         if(busy){status->setText("Cancel the running export before closing.");event->ignore();}
-        else {if(inspectProcess)inspectProcess->kill();clearPreviewWindow();if(previewProcess)previewProcess->kill();event->accept();}
+        else {
+            if(previewPollTimer)previewPollTimer->stop();
+            if(inspectProcess)inspectProcess->kill();
+            if(catalogProcess)catalogProcess->kill();
+            if(previewProcess){auto viewer=previewProcess;viewer->kill();viewer->waitForFinished(1000);}
+            clearPreviewWindow();removeFileIfSet(previewControlPath);removeFileIfSet(previewStatusPath);removeFileIfSet(previewFramePath);
+            event->accept();
+        }
     }
 public:
     Studio() {
         QFile paths(QCoreApplication::applicationDirPath()+"/paths.json");
         if(paths.open(QIODevice::ReadOnly))defaults=QJsonDocument::fromJson(paths.readAll()).object();
         loadSceneCatalog();
-        setWindowTitle("ThreeRings Studio · " TRS_VERSION " · Preview");resize(1120,850);
-        auto central=new QWidget;setCentralWidget(central);auto layout=new QVBoxLayout(central);
-        auto title=new QLabel("ThreeRings Studio");title->setStyleSheet("font-size:25px;font-weight:600;");layout->addWidget(title);
-        auto subtitle=new QLabel("Spiral Knights → Blender  •  models, animations, levels and skyboxes");layout->addWidget(subtitle);
+        setWindowTitle("ThreeRings Studio · " TRS_VERSION " · Preview");resize(1120,820);
+        auto scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);setCentralWidget(scroll);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        auto central=new QWidget;scroll->setWidget(central);auto layout=new QVBoxLayout(central);layout->setContentsMargins(8,6,8,6);layout->setSpacing(4);
         blender=new QLineEdit(this);java=new QLineEdit(this);
         globals=new QLineEdit(backend("scene_global.xml"),this);
         colorNode=new QLineEdit(this);
         blender->hide();java->hide();globals->hide();colorNode->hide();
         const QString bundledNode=backend("Color_Replacement_Node.blend");
         if(QFileInfo(bundledNode).isFile())colorNode->setText(bundledNode);
-        auto config=new QGroupBox("Folders");auto form=new QFormLayout(config);
+        auto folderToggle=new QToolButton;folderToggle->setText("Folders");folderToggle->setCheckable(true);
+        folderToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);folderToggle->setArrowType(Qt::RightArrow);layout->addWidget(folderToggle);
+        auto config=new QWidget;auto form=new QFormLayout(config);form->setContentsMargins(8,2,8,5);form->setVerticalSpacing(3);
         game=pathRow(form,"Spiral Knights installation","game",true);
         output=pathRow(form,"Output folder (reused)","output",true);
         archive=pathRow(form,"Scenes / levels folder","archive",true);
         output->setPlaceholderText("Choose one folder for all named level, skybox and animation exports");
         layout->addWidget(config);
+        const bool foldersExpanded=settings.value("folders-expanded",false).toBool();
+        folderToggle->setChecked(foldersExpanded);folderToggle->setArrowType(foldersExpanded?Qt::DownArrow:Qt::RightArrow);config->setVisible(foldersExpanded);
+        connect(folderToggle,&QToolButton::toggled,this,[this,folderToggle,config](bool expanded){
+            folderToggle->setArrowType(expanded?Qt::DownArrow:Qt::RightArrow);config->setVisible(expanded);settings.setValue("folders-expanded",expanded);
+        });
         tabs=new QTabWidget;
-        auto animations=new QWidget;auto animLayout=new QVBoxLayout(animations);
-        auto explanation=new QLabel("Export stored knight clips as Blender Actions. Select a rigged UE character .blend below to also bake those Actions onto its existing skeleton and meshes.");
-        explanation->setWordWrap(true);animLayout->addWidget(explanation);
-        ueNames=new QCheckBox("Rename exported source rig to anatomical UE bone names");ueNames->setChecked(false);animLayout->addWidget(ueNames);
-        fbx=new QCheckBox("Also export FBX clips (UE skeletal mesh and animations when a character is selected)");animLayout->addWidget(fbx);
-        auto ueForm=new QFormLayout;
-        ueCharacter=pathRow(ueForm,"Rigged UE character .blend","ue-character",false);
-        ueCharacter->setPlaceholderText("Optional: retarget onto this model's existing 88-bone armature");
-        animLayout->addLayout(ueForm);
-        animLayout->addStretch();tabs->addTab(animations,"Knight animations");
+        tabs->addTab(animationPage(),"Knight animations");
         tabs->addTab(modelPage(),"Models");
         tabs->addTab(sourcePage("Select a saved SKSA scene. Static geometry, instances and textures are exported; runtime-only effects are listed in the report.",levels,false),"Levels");
         tabs->addTab(sourcePage("Select a skybox wrapper or model. Geometry and parallax metadata are preserved. Camera-follow motion is not baked.",skies,true),"Skyboxes");
-        connect(tabs,&QTabWidget::currentChanged,this,[this]{QTimer::singleShot(0,this,[this]{updatePreviewThumbnail();});});
+        auto recipesPage=new QWidget;auto recipesLayout=new QVBoxLayout(recipesPage);
+        auto recipesInfo=new QLabel("Export all recipe definitions and their material, item, level, and property requirements. TRS reads the installed recipe.dat directly and checks every recipe implementation, ingredient, and parameter against the saved XML before resolving derived recipes.");
+        recipesInfo->setWordWrap(true);recipesLayout->addWidget(recipesInfo);recipesLayout->addStretch();
+        tabs->addTab(recipesPage,"Recipes");
+        connect(tabs,&QTabWidget::currentChanged,this,[this](int index){
+            if(!batch&&index==0&&animations->count()==0&&!catalogProcess)scanAnimations();
+            QTimer::singleShot(0,this,[this]{updatePreviewImage();});
+        });
+        connect(game,&QLineEdit::editingFinished,this,[this]{if(tabs->currentIndex()==0)scanAnimations();});
+        QTimer::singleShot(0,this,[this]{if(!batch&&tabs->currentIndex()==0&&animations->count()==0&&QFileInfo::exists(QDir(game->text()).filePath("rsrc/character/pc/model.dat")))scanAnimations();});
         layout->addWidget(tabs,1);
-        auto actions=new QHBoxLayout;run=new QPushButton("Export to Blender");run->setDefault(true);actions->addWidget(run);
+        auto actions=new QHBoxLayout;
+        auto exportStack=new QStackedWidget;
+        auto animationActionsPage=new QWidget;auto animationActionsRow=new QHBoxLayout(animationActionsPage);animationActionsRow->setContentsMargins(0,0,0,0);
+        auto animationExportButton=new QPushButton("Export animation to Blender");
+        animationExportButton->setFixedWidth(188);
+        auto animationExportMenu=new QMenu(animationExportButton);
+        auto exportSingleAction=animationExportMenu->addAction("Export single animation");
+        auto exportAllAction=animationExportMenu->addAction("Export all animations");
+        animationExportButton->setMenu(animationExportMenu);animationActionsRow->addWidget(animationExportButton);animationActionsRow->addStretch();
+        exportButtons.append(animationExportButton);exportStack->addWidget(animationActionsPage);
+        auto actionPage=[this,exportStack](const QStringList &labels){
+            auto page=new QWidget;auto row=new QHBoxLayout(page);row->setContentsMargins(0,0,0,0);
+            for(const QString &label:labels){auto button=new QPushButton(label);button->setFixedWidth(188);row->addWidget(button);exportButtons.append(button);}
+            row->addStretch();exportStack->addWidget(page);return page;
+        };
+        actionPage({"Export selected model to Blender"});
+        actionPage({"Export selected level to Blender"});
+        actionPage({"Export selected skybox to Blender"});
+        actionPage({"Export recipes to JSON"});
+        actions->addWidget(exportStack,1);
         cancel=new QPushButton("Cancel");cancel->setEnabled(false);actions->addWidget(cancel);
         openResult=new QPushButton("Open output folder");openResult->setEnabled(false);actions->addWidget(openResult);
-        actions->addStretch();layout->addLayout(actions);
+        layout->addLayout(actions);
         status=new QLabel("Ready. Configure paths and choose an export.");status->setWordWrap(true);layout->addWidget(status);
         progress=new QProgressBar;progress->setRange(0,1);progress->setValue(0);layout->addWidget(progress);
-        log=new QPlainTextEdit;log->setReadOnly(true);log->setMaximumBlockCount(10000);log->setMinimumHeight(120);layout->addWidget(log);
-        connect(run,&QPushButton::clicked,this,[this]{
-            const int tab=tabs->currentIndex();
-            start(tab==0?"animation":tab==1?"model":tab==2?"scene":"skybox",
-                tab==1?selection(models):tab==2?selection(levels):tab==3?selection(skies):QString());
-        });
+        log=new QPlainTextEdit;log->setReadOnly(true);log->setMaximumBlockCount(10000);log->setMinimumHeight(82);log->setMaximumHeight(110);layout->addWidget(log);
+        connect(exportSingleAction,&QAction::triggered,this,[this]{exportSelectedAnimationRequested=true;start("animation",attachModel->isChecked()?selection(models):QString());});
+        connect(exportAllAction,&QAction::triggered,this,[this]{exportSelectedAnimationRequested=false;start("animation",attachModel->isChecked()?selection(models):QString());});
+        connect(exportButtons[1],&QAbstractButton::clicked,this,[this]{start("model",selection(models));});
+        connect(exportButtons[2],&QAbstractButton::clicked,this,[this]{start("scene",selection(levels));});
+        connect(exportButtons[3],&QAbstractButton::clicked,this,[this]{start("skybox",selection(skies));});
+        connect(exportButtons[4],&QAbstractButton::clicked,this,[this]{start("recipes",{});});
+        connect(tabs,&QTabWidget::currentChanged,exportStack,&QStackedWidget::setCurrentIndex);
         connect(cancel,&QPushButton::clicked,this,[this]{cancelled=true;cancel->setEnabled(false);process.kill();});
         connect(openResult,&QPushButton::clicked,this,[this]{QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(resultPath).absolutePath()));});
         process.setProcessChannelMode(QProcess::MergedChannels);
@@ -662,24 +878,66 @@ public:
             next();
         });
     }
+    void startRecipes() {
+        if(busy)return;
+        busy=true;cancelled=false;mode="recipes";log->clear();pending.clear();selectedOutput.clear();stagingPath.clear();ueResultPath.clear();
+        auto fail=[this](const QString &message){finish(false,message);};
+        if(game->text().trimmed().isEmpty()){fail("Choose the Spiral Knights installation folder.");return;}
+        if(output->text().trimmed().isEmpty()){fail("Choose an export folder.");return;}
+        const QString dat=QDir(game->text()).filePath("rsrc/config/recipe.dat");
+        if(!QFileInfo(dat).isFile()){fail("The game recipe.dat file is missing.");return;}
+        for(const QString &file:QStringList{"trs-export.jar","recipe-compat.jar","recipe.xml","recipe_property.xml","export_recipes.py"})
+            if(!QFileInfo(backend(file)).isFile()){fail("Recipe backend file is missing: "+file);return;}
+        const QString python=QDir(QFileInfo(bundledBlender()).absolutePath()).filePath("4.2/python/bin/python.exe");
+        if(!QFileInfo(python).isFile()){fail("Packaged Blender Python is missing; restore the complete application folder.");return;}
+        const QString javaPath=javaExecutable();
+        if(!QFileInfo(javaPath).isFile()){fail("Java executable missing; choose a compatible runtime.");return;}
+        selectedOutput=QFileInfo(output->text()).absoluteFilePath();
+        if(!QDir().mkpath(selectedOutput)){fail("Cannot create the selected export folder.");return;}
+        currentSource=dat;previousPrefix.clear();exportPrefix=prefixFor("recipes",dat,game->text());
+        logFile.setFileName(QDir(selectedOutput).filePath(exportPrefix+".export.log"));
+        if(!logFile.open(QIODevice::WriteOnly|QIODevice::Truncate)){fail("Cannot replace the recipe export log.");return;}
+        append("ThreeRings Studio " TRS_VERSION "\nLog: "+logFile.fileName()+"\nMode: recipes\nSource: "+dat+"\n");
+        stagingPath=QDir(selectedOutput).filePath(".trs-stage-"+QUuid::createUuid().toString(QUuid::WithoutBraces));
+        const QString binary=QDir(stagingPath).filePath("binary-recipes.json");
+        resultPath=QDir(stagingPath).filePath("recipes.json");bundlePath=resultPath;
+        pending.append({"Read installed recipe ingredients",javaPath,{"-Xshare:off","--add-opens=java.base/java.lang=ALL-UNNAMED","-cp",backend("recipe-compat.jar")+QDir::listSeparator()+backend("trs-export.jar")+QDir::listSeparator()+QDir(game->text()).filePath("code/*"),"RecipeBinaryExport",dat,binary}});
+        pending.append({"Compare and resolve recipe requirements",python,{backend("export_recipes.py"),"--catalog",backend("recipe.xml"),"--properties",backend("recipe_property.xml"),"--binary",binary,"--game-dat",dat,"--output",resultPath}});
+        append("Output: "+selectedOutput+"\n");setExportButtonsEnabled(false);cancel->setEnabled(true);openResult->setEnabled(false);tabs->setEnabled(false);progress->setRange(0,0);progress->setFormat("Export in progress");next();
+    }
     void start(const QString &kind,const QString &source) {
+        if(kind=="recipes"){startRecipes();return;}
         if(busy)return;
         busy=true;cancelled=false;mode=kind;currentSource=source;log->clear();pending.clear();selectedOutput.clear();stagingPath.clear();ueResultPath.clear();
+        selectedAnimationClip=kind=="animation"?(batch?batchAnimationClip:(exportSelectedAnimationRequested?selection(animations):QString())):QString();
+        selectedAnimationAttached=kind=="animation"?(batch?!batchAnimationModel.isEmpty():attachModel->isChecked()):false;
         auto fail=[this](const QString &s){finish(false,s);};
         if(game->text().trimmed().isEmpty()){fail("Choose the Spiral Knights installation folder.");return;}
         if(output->text().trimmed().isEmpty()){fail("Choose an export folder.");return;}
+        if(kind=="animation"&&exportSelectedAnimationRequested&&!batch&&selectedAnimationClip.isEmpty()){
+            fail("Select an animation in the list, or choose Export all animations.");return;
+        }
+        if(kind=="animation"&&selectedAnimationAttached&&source.isEmpty()){
+            fail("Select a model in the Models tab before exporting attached animations.");return;
+        }
+        if(kind=="animation"&&!selectedAnimationClip.isEmpty()&&selectedAnimationClip.contains("..")){
+            fail("Invalid animation name.");return;
+        }
         QString destination=QFileInfo(output->text()).absoluteFilePath();
         if(!QDir().mkpath(destination)){fail("Cannot create the selected export folder.");return;}
         selectedOutput=destination;
         currentScene=kind=="scene"?identifyScene(source):SceneIdentity{};
-        previousPrefix=prefixFor(kind,source,game->text());
+        const QString animationIdentity=kind=="animation"?(selectedAnimationAttached?source:QString())+(selectedAnimationClip.isEmpty()?QString():"|"+selectedAnimationClip):source;
+        previousPrefix=prefixFor(kind,animationIdentity,game->text());
         QString displayTitle=currentScene.title;
         if(kind=="model"){
             displayTitle=QFileInfo(source).dir().dirName()+"-"+QFileInfo(source).completeBaseName();
             const QString variant=batchModelVariant.isEmpty()?(modelVariant->currentIndex()>0?modelVariant->currentText():QString()):batchModelVariant;
             if(!variant.isEmpty())displayTitle+="-"+variant;
         }
-        exportPrefix=prefixFor(kind,source,game->text(),displayTitle);
+        if(kind=="animation"&&(!animationIdentity.isEmpty()))
+            displayTitle=QString("knight-%1-%2").arg(selectedAnimationAttached?QFileInfo(source).completeBaseName():"animations",selectedAnimationClip.isEmpty()?"all":selectedAnimationClip);
+        exportPrefix=prefixFor(kind,animationIdentity,game->text(),displayTitle);
         logFile.setFileName(QDir(destination).filePath(exportPrefix+".export.log"));
         if(!logFile.open(QIODevice::WriteOnly|QIODevice::Truncate)){fail("Cannot replace the export log in the selected folder.");return;}
         append("ThreeRings Studio " TRS_VERSION "\nLog: "+logFile.fileName()+"\nMode: "+kind+"\nSource: "+source+"\n");
@@ -689,30 +947,28 @@ public:
         QString rsrc=QDir(game->text()).filePath("rsrc");
         if(!QFileInfo::exists(rsrc+"/character/pc/model.dat")){fail("Game resource directory is incomplete.");return;}
         if(!QFileInfo(blenderExecutable()).isFile()){fail("Packaged Blender 4.2 LTS is missing; restore the complete application folder.");return;}
-        if(kind!="animation"&&!QFileInfo(source).isFile()){fail("Select a readable source file.");return;}
+        if((kind!="animation"||selectedAnimationAttached)&&!QFileInfo(source).isFile()){fail("Select a readable source file.");return;}
+        if(selectedAnimationAttached){
+            const QString resourceRoot=QFileInfo(rsrc).canonicalFilePath();
+            const QString modelPath=QFileInfo(source).canonicalFilePath();
+            if(!QDir::fromNativeSeparators(modelPath).startsWith(QDir::fromNativeSeparators(resourceRoot)+"/",Qt::CaseInsensitive)){
+                fail("The attached model must be inside this game installation's rsrc folder.");return;
+            }
+        }
         if(!QFileInfo::exists(backend("trs-export.jar"))||!QFileInfo::exists(backend("build_blend.py"))){fail("Backend files missing. Restore the complete application folder.");return;}
-        const QString ueModel=kind=="animation"?ueCharacter->text().trimmed():QString();
+        const QString ueModel=kind=="animation"&&!selectedAnimationAttached?ueCharacter->text().trimmed():QString();
         if(!ueModel.isEmpty() && (!QFileInfo(ueModel).isFile() || !ueModel.endsWith(".blend",Qt::CaseInsensitive))){
             fail("Choose a readable rigged UE character .blend file.");return;
         }
         stagingPath=QDir(destination).filePath(".trs-stage-"+QUuid::createUuid().toString(QUuid::WithoutBraces));
-        QString javaPath=javaExecutable();
-        if(java->text().isEmpty()) {
-            QString runtime=QDir(game->text()).filePath("java_vm");
-            const QString installedJava=runtime+"/bin/java.exe";
-            if(QFileInfo::exists(runtime+"/lib/ext")) {
-                QString cache=QStandardPaths::writableLocation(QStandardPaths::CacheLocation)+"/game-java";
-                // The cache belongs exclusively to TRS. Remove a stale extension folder before
-                // the incremental copy because modern Java refuses to start when it is present.
-                QDir(cache+"/lib/ext").removeRecursively();
-                pending.append({"Prepare compatible game Java runtime","C:/Windows/System32/robocopy.exe",{QDir::toNativeSeparators(runtime),QDir::toNativeSeparators(cache),"/E","/XD","ext","/R:1","/W:1","/NFL","/NDL","/NJH","/NJS","/NP"},7});
-                javaPath=cache+"/bin/java.exe";
-            }else if(QFileInfo::exists(installedJava))javaPath=installedJava;
-        }
-        if(pending.isEmpty()&&!QFileInfo(javaPath).isFile()){fail("Java executable missing; choose a runtime compatible with the installed game.");return;}
-        QStringList args={"-Xmx4g","-Xshare:off","-cp",backend("trs-export.jar")+QDir::listSeparator()+QDir(game->text()).filePath("code/*"),kind=="animation"?"KnightAnimationExport":"SceneExport",rsrc};
+        const QString javaPath=javaExecutable();
+        if(!QFileInfo(javaPath).isFile()){fail("Java executable missing. Use the complete release or specify a compatible runtime with --java.");return;}
+        const QStringList javaArgs={"-Xmx4g","-Xshare:off","-Dtrs.legacyPlaceables="+backend("placeable.xml"),"-cp",
+            backend("trs-export.jar")+QDir::listSeparator()+QDir(game->text()).filePath("code/*")};
+        QStringList args=javaArgs+QStringList{kind=="animation"?"KnightAnimationExport":"SceneExport",rsrc};
         if(kind!="animation")args<<source;
         args<<stagingPath;
+        if(kind=="animation"&&!selectedAnimationClip.isEmpty())args<<selectedAnimationClip;
         if(kind!="animation"&&!globals->text().isEmpty()){
             if(!QFileInfo(globals->text()).isFile()){fail("Legacy globals XML path does not exist. Select it or clear the field.");return;}
             args<<globals->text();
@@ -728,10 +984,21 @@ public:
                 if(it.value()->currentIndex()>0)args<<it.key()+"="+it.value()->currentData().toString();
         }
         pending.append({"Extract game data",javaPath,args});
+        if(selectedAnimationAttached){
+            QStringList modelArgs=javaArgs+QStringList{
+                "SceneExport",rsrc,source,stagingPath+"/model",globals->text().isEmpty()?QString():globals->text()};
+            const QString variant=batchModelVariant.isEmpty()?(modelVariant->currentIndex()>0?modelVariant->currentData().toString():QString()):batchModelVariant;
+            if(!variant.isEmpty())modelArgs<<"Model="+variant;
+            for(auto it=modelChoiceEditors.cbegin();it!=modelChoiceEditors.cend();++it)
+                if(it.value()->currentIndex()>0)modelArgs<<it.key()+"="+it.value()->currentData().toString();
+            pending.append({"Extract selected model and skin weights",javaPath,modelArgs});
+        }
         bundlePath=stagingPath+(kind=="animation"?"/knight-animations.json":"/scene.json");resultPath=stagingPath+"/"+(kind=="animation"?"Knight-Animations.blend":kind=="scene"?"Level.blend":kind=="model"?"Model.blend":"Skybox.blend");
         QString logicalBundle=QDir(destination).filePath(exportPrefix+"."+(kind=="animation"?"knight-animations.json":"scene.json"));
         QStringList blendArgs={"--background","--factory-startup","--python-exit-code","1","--python",backend("build_blend.py"),"--",kind,bundlePath,resultPath,"--logical-bundle",logicalBundle};
-        if(kind=="animation"&&ueNames->isChecked())blendArgs<<"--ue-names";
+        if(kind=="animation"&&ueNames->isChecked()&&!selectedAnimationAttached)blendArgs<<"--ue-names";
+        if(kind=="animation"&&!selectedAnimationClip.isEmpty())blendArgs<<"--clip"<<selectedAnimationClip;
+        if(selectedAnimationAttached)blendArgs<<"--model-bundle"<<stagingPath+"/model/scene.json"<<"--logical-model-bundle"<<QDir(destination).filePath(exportPrefix+".scene.json");
         if(kind=="animation"&&fbx->isChecked()&&ueModel.isEmpty())blendArgs<<"--fbx";
         if(kind=="model"&&glb->isChecked())blendArgs<<"--glb";
         if(!colorNode->text().isEmpty()){
@@ -752,7 +1019,7 @@ public:
             }
             pending.append({"Retarget onto UE character",blenderExecutable(),retargetArgs});
         }
-        append("Output: "+destination+"\n");run->setEnabled(false);cancel->setEnabled(true);openResult->setEnabled(false);tabs->setEnabled(false);progress->setRange(0,0);next();
+        append("Output: "+destination+"\nJava: "+javaPath+"\n");setExportButtonsEnabled(false);cancel->setEnabled(true);openResult->setEnabled(false);tabs->setEnabled(false);progress->setRange(0,0);progress->setFormat("Export in progress");next();
     }
     void commandLine(const QCommandLineParser &parser) {
         for(auto pair:QList<QPair<QString,QLineEdit*>>{{"game",game},{"blender",blender},{"java",java},{"output",output},{"globals",globals},{"archive",archive},{"color-node",colorNode},{"ue-character",ueCharacter}})
@@ -760,36 +1027,52 @@ public:
         ueNames->setChecked(parser.isSet("ue-names")&&!parser.isSet("source-names"));fbx->setChecked(parser.isSet("fbx"));
         batchModelVariant=parser.value("model-variant");
         batchUeFbxClips=parser.value("ue-fbx-clips");
+        batchAnimationClip=parser.value("animation-clip");
+        batchAnimationModel=parser.value("animation-model");
+        if(parser.isSet("window-size")){
+            const QStringList size=parser.value("window-size").split('x');
+            if(size.size()==2)resize(qMax(640,size[0].toInt()),qMax(480,size[1].toInt()));
+        }
         if(parser.isSet("tab")){
             const QString tab=parser.value("tab");
-            tabs->setCurrentIndex(tab=="models"?1:tab=="levels"?2:tab=="skyboxes"?3:0);
+            tabs->setCurrentIndex(tab=="models"?1:tab=="levels"?2:tab=="skyboxes"?3:tab=="recipes"?4:0);
         }
         if(parser.isSet("preview-source")){
             const QString source=QFileInfo(parser.value("preview-source")).absoluteFilePath();
             auto item=new QListWidgetItem(QDir(QDir(game->text()).filePath("rsrc")).relativeFilePath(source),models);
-            item->setData(Qt::UserRole,source);models->setCurrentItem(item);tabs->setCurrentIndex(1);
-            QTimer::singleShot(500,this,[this]{previewModel();});
+            item->setData(Qt::UserRole,source);models->setCurrentItem(item);
+            if(parser.isSet("preview-animation")){
+                const QString clip=parser.value("preview-animation");
+                auto animationItem=new QListWidgetItem(clip,animations);animationItem->setData(Qt::UserRole,clip);
+                animations->setCurrentItem(animationItem);tabs->setCurrentIndex(0);
+                QTimer::singleShot(500,this,[this]{previewAnimation();});
+            }else{
+                tabs->setCurrentIndex(1);
+                QTimer::singleShot(500,this,[this]{previewModel();});
+            }
         }
         if(parser.isSet("batch")){
             batch=true;QString kind=parser.value("batch");
-            tabs->setCurrentIndex(kind=="model"?1:kind=="scene"?2:kind=="skybox"?3:0);
+            if(kind=="animation"&&!parser.isSet("ue-character"))ueCharacter->clear();
+            tabs->setCurrentIndex(kind=="model"?1:kind=="scene"?2:kind=="skybox"?3:kind=="recipes"?4:0);
             QTimer::singleShot(0,this,[this,kind,&parser]{
-                if(kind!="animation"&&kind!="scene"&&kind!="skybox"&&kind!="model"){QCoreApplication::exit(2);return;}
-                start(kind,parser.value("source"));
+                if(kind!="animation"&&kind!="scene"&&kind!="skybox"&&kind!="model"&&kind!="recipes"){QCoreApplication::exit(2);return;}
+                start(kind,kind=="animation"?batchAnimationModel:parser.value("source"));
             });
             if(parser.isSet("cancel-after-ms"))QTimer::singleShot(qMax(1,parser.value("cancel-after-ms").toInt()),this,[this]{cancel->click();});
         }
-        if(parser.isSet("screenshot"))QTimer::singleShot(parser.isSet("preview-source")?7000:400,this,[this,&parser]{
+        if(parser.isSet("screenshot"))QTimer::singleShot(parser.isSet("preview-source")?7000:2500,this,[this,&parser]{
             const QPixmap image=grab();
             image.save(parser.value("screenshot"));if(!batch)qApp->quit();
         });
+        if(parser.isSet("close-after-ms"))QTimer::singleShot(qMax(1,parser.value("close-after-ms").toInt()),this,[this]{close();});
     }
 };
 
 int main(int argc,char **argv) {
     QApplication app(argc,argv);app.setApplicationName("ThreeRingsStudio");app.setOrganizationName("ThreeRingsSharp");app.setApplicationVersion(TRS_VERSION);
     QCommandLineParser parser;parser.setApplicationDescription("ThreeRings Studio export frontend");parser.addHelpOption();parser.addVersionOption();
-    for(const auto &name:{"batch","source","game","blender","java","output","globals","archive","screenshot","color-node","cancel-after-ms","model-variant","tab","ue-character","ue-fbx-clips","preview-source"})parser.addOption({name,QString("Set %1").arg(name),"value"});
+    for(const auto &name:{"batch","source","game","blender","java","output","globals","archive","screenshot","color-node","cancel-after-ms","close-after-ms","model-variant","tab","ue-character","ue-fbx-clips","preview-source","preview-animation","animation-clip","animation-model","window-size"})parser.addOption({name,QString("Set %1").arg(name),"value"});
     parser.addOption({"ue-names","Rename the exported source rig to anatomical UE bone names"});
     parser.addOption({"source-names","Keep original SK bone names (legacy override)"});parser.addOption({"fbx","Also export animation FBX files"});
     parser.addOption({"glb","Also export a single GLB for a selected model (enabled by default)"});parser.process(app);

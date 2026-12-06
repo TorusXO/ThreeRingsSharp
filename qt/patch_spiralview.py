@@ -16,6 +16,7 @@ from pathlib import Path
 SOUNDER_PREFIX = "com/threerings/openal/config/SounderConfig"
 CONFIG_GROUP = "com/threerings/config/ConfigGroup.class"
 CONFIG_GROUP_INNER_PREFIX = "com/threerings/config/ConfigGroup$"
+TRS_PREVIEW_PREFIX = "com/torusxo/trs/TrsModelPreview"
 
 
 def compiler_classpath(source: Path, destination: Path) -> None:
@@ -36,7 +37,7 @@ def build(viewer: Path, clyde: Path, class_root: Path, destination: Path) -> Non
     ):
         for item in source.infolist():
             if (item.filename == CONFIG_GROUP or item.filename.startswith(CONFIG_GROUP_INNER_PREFIX) or
-                    item.filename.startswith(SOUNDER_PREFIX)):
+                    item.filename.startswith(SOUNDER_PREFIX) or item.filename.startswith(TRS_PREVIEW_PREFIX)):
                 continue
             output.writestr(item, source.read(item.filename))
         for item in dependency.infolist():

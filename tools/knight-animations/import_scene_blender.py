@@ -151,7 +151,7 @@ def import_scene(path):
         # Materials belong to objects, so identical geometry can share storage
         # even when two placements use different recolors or surface materials.
         geometry_key = hashlib.sha256(json.dumps(
-            {k: source.get(k) for k in ("positions", "normals", "uv", "colors", "faces")},
+            {k: source.get(k) for k in ("positions", "normals", "uv", "colors", "faces", "bones", "boneIndices", "boneWeights")},
             sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         if geometry_key in mesh_cache:
             meshes.append(mesh_cache[geometry_key])
@@ -258,6 +258,10 @@ def import_scene(path):
         obj["trs_entry"] = instance["entry"]
         obj["trs_model"] = instance["model"]
         obj["trs_reference"] = instance["reference"]
+        if instance.get("bone"):
+            obj["trs_bone"] = instance["bone"]
+        if mesh_id is not None and data["meshes"][mesh_id].get("bones"):
+            obj["trs_skin_mesh"] = mesh_id
         objects.append(obj)
         expected.append(transform)
     for source in data["metadata"]:

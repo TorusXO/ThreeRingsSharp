@@ -16,17 +16,20 @@ public final class KnightAnimationExport {
         throw new NoSuchFieldException(value.getClass().getName()+"."+name);
     }
     static Object read(Path path) throws Exception {
-        Class<?> c=Class.forName("com.threerings.export.BinaryImporter");
         try (InputStream stream=Files.newInputStream(path)) {
-            Object reader=c.getConstructor(InputStream.class).newInstance(stream);
-            try {
-                // Obfuscated installations retain the unique zero-argument Object reader.
-                for (Method m:c.getDeclaredMethods())
-                    if (Modifier.isPublic(m.getModifiers()) && !Modifier.isStatic(m.getModifiers()) &&
-                        m.getParameterCount()==0 && m.getReturnType()==Object.class) return m.invoke(reader);
-                throw new IOException("Cannot locate BinaryImporter.readObject in this game version");
-            } finally { c.getMethod("close").invoke(reader); }
+            return readImportedObject("BinaryImporter",stream);
         }
+    }
+    static Object readImportedObject(String importer,InputStream stream)throws Exception {
+        Class<?> type=Class.forName("com.threerings.export."+importer);
+        Object reader=type.getConstructor(InputStream.class).newInstance(stream);
+        try {
+            // Both importers retain this signature across game obfuscation updates.
+            for(Method method:type.getDeclaredMethods())
+                if(Modifier.isPublic(method.getModifiers())&&!Modifier.isStatic(method.getModifiers())&&
+                    method.getParameterCount()==0&&method.getReturnType()==Object.class)return method.invoke(reader);
+            throw new IOException("Cannot locate "+importer+".readObject in this game version");
+        } finally {type.getMethod("close").invoke(reader);}
     }
     static Map<String,Object> map(Object... pairs) {
         Map<String,Object> result=new LinkedHashMap<>();
@@ -118,8 +121,9 @@ public final class KnightAnimationExport {
         return "["+String.join(",",parts)+"]";
     }
     public static void main(String[] args) throws Exception {
-        if(args.length!=2)throw new IllegalArgumentException("Usage: KnightAnimationExport <rsrc directory> <new output directory>");
+        if(args.length<2||args.length>3)throw new IllegalArgumentException("Usage: KnightAnimationExport <rsrc directory> <new output directory> [clip name]");
         Path rsrc=Paths.get(args[0]).toAbsolutePath(),out=Paths.get(args[1]).toAbsolutePath();
+        String selected=args.length==3?args[2]:null;
         if(Files.exists(out))throw new IOException("Use a new output directory: "+out);
         Object model=read(rsrc.resolve("character/pc/model.dat"));
         bone(field(field(model,"implementation"),"root"),-1);
@@ -130,6 +134,8 @@ public final class KnightAnimationExport {
         }
         for(Path path:paths) {
             String name=rsrc.relativize(path).toString().replace('\\','/');
+            String clipName=name.startsWith("character/pc/")?name.substring("character/pc/".length()).replaceFirst("\\.dat$",""):"";
+            if(selected!=null&&!selected.equals(clipName))continue;
             try {
                 Object config=read(path);
                 if(!config.getClass().getName().equals("com.threerings.opengl.model.config.AnimationConfig"))continue;
@@ -137,13 +143,13 @@ public final class KnightAnimationExport {
                 if(!impl.getClass().getName().endsWith("AnimationConfig$Imported")) {
                     skipped.add(map("file",name,"reason","Requires composition or procedural evaluation","type",impl.getClass().getName()));continue;
                 }
-                clips.add(clip(impl,name.substring("character/pc/".length(),name.length()-4)));
+                clips.add(clip(impl,clipName));
             } catch(Exception e) {
                 Throwable cause=e;while(cause.getCause()!=null)cause=cause.getCause();
                 skipped.add(map("file",name,"reason",cause.toString()));
             }
         }
-        if(clips.isEmpty())throw new IOException("No clips exported; check game version and resource directory. "+json(skipped));
+        if(clips.isEmpty())throw new IOException("No clips exported"+(selected==null?"":" for "+selected)+"; check game version and resource directory. "+json(skipped));
         Files.createDirectories(out);
         Files.writeString(out.resolve("knight-animations.json"),json(map("format","trs-knight-animations-1",
             "coordinateSystem","Clyde Z-up; source local matrices, game units","bones",bones,"clips",clips)));
