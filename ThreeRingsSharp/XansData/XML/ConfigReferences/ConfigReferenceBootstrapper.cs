@@ -39,12 +39,14 @@ namespace ThreeRingsSharp.XansData.XML.ConfigReferences {
 		/// </summary>
 		public static ConfigReferenceContainer ConfigReferences {
 			get {
+				if (InstalledReferences != null) return InstalledReferences;
 				FileInfo mergedBinFile = new FileInfo(CurrentExeDir + "MergedConfigReferences.bin");
 				if (!mergedBinFile.Exists) PopulateConfigRefs();
 				return _ConfigReferences;
 			}
 		}
 		private static readonly ConfigReferenceContainer _ConfigReferences = new ConfigReferenceContainer();
+		internal static ConfigReferenceContainer InstalledReferences { get; set; }
 
 
 		/// <summary>

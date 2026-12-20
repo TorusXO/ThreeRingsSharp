@@ -133,6 +133,7 @@ namespace ThreeRingsSharp.XansData {
 		/// The <see cref="Armature"/> that this <see cref="Model3D"/> is attached to.
 		/// </summary>
 		public Armature AttachmentNode { get; set; } = null;
+		internal object ExportRigGroup { get; set; }
 
 		/// <summary>
 		/// The <see cref="Model3D"/> that serves as this <see cref="Model3D"/>'s parent. If <see cref="AttachmentNode"/> is set, it will take precedence over this.

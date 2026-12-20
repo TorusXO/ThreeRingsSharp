@@ -10,6 +10,7 @@ using ThreeRingsSharp.XansData.Exceptions;
 using ThreeRingsSharp.XansData.Extensions;
 using ThreeRingsSharp.XansData.IO.GLTF.JSON;
 using ThreeRingsSharp.XansData.Structs;
+using ThreeRingsSharp.XansData.XML.ConfigReferences;
 using static ThreeRingsSharp.XansData.Animation;
 
 namespace ThreeRingsSharp.XansData.IO.GLTF {
@@ -98,7 +99,6 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 			int currentAccessorIndex = 0; // This is identical to currentBufferViewIndex for now, it's just here in case I decide to change this behavior
 			int currentBufferViewIndex = 0;
 			int currentMeshIndex = 0;
-			int currentModelIndex = 0;
 			int currentOffset = 0;
 			int totalTextureCount = 0;
 			int totalMaterialCount = 0;
@@ -110,24 +110,22 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 			int currentSkinIndex = 0;
 			int currentNodeIndex = 0;
 
-			// A mapping from texture filepath to integer index for textures in the glTF data.
-			Dictionary<string, int> texFileToIndexMap = new Dictionary<string, int>();
-
-			// Keep track of meshes that have fake materials since they had no textures.
-			// This is handy because users may want to add a texture to a model, and if there's hundreds of this model, it can be very tedious.
+			Dictionary<string, int> textureMaterials = new Dictionary<string, int>();
 			Dictionary<MeshData, GLTFMaterial> meshesWithDummyMaterials = new Dictionary<MeshData, GLTFMaterial>();
+			Dictionary<(GLTFMesh, int), GLTFMesh> materialMeshes = new Dictionary<(GLTFMesh, int), GLTFMesh>();
 
 			// A mapping from MeshData to its associated GLTFMesh
 			Dictionary<MeshData, GLTFMesh> meshesToGLTF = new Dictionary<MeshData, GLTFMesh>();
 
 			// A mapping from an Armature to its associated GLTFNode
 			Dictionary<Armature, GLTFNode> armatureToNodeMap = new Dictionary<Armature, GLTFNode>();
+			var rigGroups = new Dictionary<object, (GLTFNode container, Dictionary<string, int> joints)>();
+			var animationsByName = new Dictionary<string, GLTFAnimation>(StringComparer.Ordinal);
 
 			// A mapping from a GLTFNode to the Model3D it was created from.
 			Dictionary<Model3D, GLTFNode> modelToNodeMap = new Dictionary<Model3D, GLTFNode>();
 
 			// A list of node IDs that the scene SHOULD include.
-			List<int> sceneNodes = new List<int>();
 
 			// A list of all empty Model3Ds that have no children (no other Model3D references them as their parent)
 			// This will start as every model that's empty and then things will be removed from it.
@@ -599,18 +597,14 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 			// This is kind of like MeshData compared to Model3D -- multiple Model3Ds may share MeshData.
 
 			foreach (Model3D model in models) {
-				// modelHasTextures is used to track if a dummy material should be cr
-				bool modelHasValidTextures = false;
 				if (model.Textures.Count > 0) {
 					foreach (string texPath in model.Textures) {
 						if (!string.IsNullOrEmpty(texPath)) {
 							FileInfo texFile = new FileInfo(ResourceDirectoryGrabber.ResourceDirectoryPath + texPath);
 							if (texFile.Exists) {
-								modelHasValidTextures = true;
-
-								if (!texFileToIndexMap.ContainsKey(texPath)) {
+								if (!textureMaterials.ContainsKey(texPath)) {
 									// New texture. Append it.
-									texFileToIndexMap[texPath] = totalTextureCount;
+									textureMaterials[texPath] = totalMaterialCount;
 
 									if (EmbedTextures) {
 										XanLogger.WriteLine($"Embedding [{texFile.FullName}].", XanLogger.DEBUG);
@@ -626,6 +620,10 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 											ByteOffset = currentOffset
 										};
 										currentOffset += iData.Item1.Length;
+										while (currentOffset % 4 != 0) {
+											binBuffer.Add(0);
+											currentOffset++;
+										}
 										currentBufferViewIndex++;
 										#endregion
 
@@ -701,21 +699,50 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 					}
 				}
 
-				if (!modelHasValidTextures && model.Mesh != null) {
-					// No valid textures on this model. Let's create a dummy material for this model's mesh if one doesn't exist already.
-					if (!meshesWithDummyMaterials.ContainsKey(model.Mesh)) {
-						meshesWithDummyMaterials[model.Mesh] = new GLTFMaterial {
-							Name = "dummymtl-" + model.Mesh.Name,
-							PBRMetallicRoughness = null,
-							ThisIndex = totalMaterialCount
-						};
-						JSONData.Materials.Add(meshesWithDummyMaterials[model.Mesh]);
-						totalMaterialCount++;
-					}
-				}
 			}
 
 			if (JSONData.Textures.Count > 0) JSONData.Samplers.Add(new GLTFTextureSampler());
+
+			GLTFMesh MeshWithMaterial(Model3D model, GLTFMesh mesh) {
+				string active = model.ActiveTexture;
+				string texture = model.Textures.FirstOrDefault(path => path != null && textureMaterials.ContainsKey(path) &&
+					(string.Equals(path, active, StringComparison.OrdinalIgnoreCase) ||
+					string.Equals(Path.GetFileName(path), active, StringComparison.OrdinalIgnoreCase)));
+				if (texture == null && !model.Mesh.HasBoneData && string.IsNullOrEmpty(active) && model.Textures.Count == 1)
+					texture = model.Textures.Find(path => path != null && textureMaterials.ContainsKey(path));
+				int material;
+				if (texture != null) {
+					material = textureMaterials[texture];
+				} else {
+					if (!meshesWithDummyMaterials.TryGetValue(model.Mesh, out GLTFMaterial neutral)) {
+						neutral = new GLTFMaterial {
+							Name = "Untextured - " + mesh.Name,
+							PBRMetallicRoughness = null,
+							AlphaMode = "OPAQUE",
+							ThisIndex = totalMaterialCount++
+						};
+						meshesWithDummyMaterials.Add(model.Mesh, neutral);
+						JSONData.Materials.Add(neutral);
+					}
+					material = neutral.ThisIndex;
+				}
+				if (materialMeshes.TryGetValue((mesh, material), out GLTFMesh result)) return result;
+				if (mesh.Primitives[0].Material < 0) {
+					foreach (var primitive in mesh.Primitives) primitive.Material = material;
+					result = mesh;
+				} else {
+					result = new GLTFMesh {
+						ThisIndex = JSONData.Meshes.Count,
+						Name = mesh.Name,
+						Primitives = mesh.Primitives.Select(primitive => new GLTFPrimitive {
+							Indices = primitive.Indices, Attributes = primitive.Attributes, Material = material
+						}).ToList()
+					};
+					JSONData.Meshes.Add(result);
+				}
+				materialMeshes.Add((mesh, material), result);
+				return result;
+			}
 
 			#endregion
 
@@ -752,48 +779,23 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 					numModelsSkipped++;
 					continue; // Go to the next iteration.
 				}
-				if (childlessEmpties.Contains(model)) {
+				if (childlessEmpties.Contains(model) && (string.IsNullOrEmpty(model.RawName) ||
+					!model.Animations.Any(clip => clip.Keyframes.Any(frame => frame.Keys.Any(key => key.Node == model.RawName))))) {
 					// This is an empty model and it's got no children that actually make use of it.
 					// Silently skip it.
 					continue;
 				}
 
-				// NEW BEHAVIOR: Empty models.
-				if (model.IsEmptyObject) {
-					// Just create a node and move on.
-					GLTFNode node = new GLTFNode {
-						ThisIndex = currentNodeIndex,
-						Name = model.Name
-					};
-					node.SetTransform(model.Transform);
-					JSONData.Nodes.Add(node);
-					modelToNodeMap[model] = node;
-					currentNodeIndex++;
-					numModelsEmpty++;
-					continue;
-				}
-
-				numModelsCreated++;
+				if (model.IsEmptyObject) numModelsEmpty++;
+				else numModelsCreated++;
 				#endregion
 
 				#region Create Vars
 				// This can get a bit awkward.
 				// For static models, we make one node to represent the model.
 				// For skinned models, we make one node to represent each *bone*.
-				if (!meshesToGLTF.ContainsKey(model.Mesh)) throw new InvalidOperationException("A Model3D referenced a mesh that was not in the registry! Model: " + model.Name);
-				GLTFMesh glMesh = meshesToGLTF[model.Mesh];
-				var accessors = glTFToAccessors[glMesh];
-				// vertexAccessor, normalAccessor, uvAccessor, indexAccessor, jointAccessor, weightAccessor
-				GLTFAccessor vertexAccessor = accessors.Item1;
-				GLTFAccessor normalAccessor = accessors.Item2;
-				GLTFAccessor uvAccessor = accessors.Item3;
-				GLTFAccessor indexAccessor = accessors.Item4;
-
-				// These two may be null, as they only exist for skinned meshes.
-				GLTFAccessor jointAccessor = accessors.Item5;
-				GLTFAccessor weightAccessor = accessors.Item6;
-
 				MeshData modelMesh = model.Mesh;
+				GLTFMesh glMesh = model.IsEmptyObject ? null : MeshWithMaterial(model, meshesToGLTF[modelMesh]);
 				int inverseBindMatrixIndex = -1;
 				int animationSamplerIndex = 0;
 
@@ -801,7 +803,7 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 				#endregion
 
 				#region Write Inverse Bind Matrices (for rigs)
-				if (modelMesh.HasBoneData) {
+				if (modelMesh?.HasBoneData == true) {
 					List<byte> bindMtxBuffer = new List<byte>();
 
 					#region Create & Append Accessor to Inverse Bind Matrices
@@ -851,7 +853,7 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 				#endregion
 
 				#region Append Nodes (for rigs)
-				if (modelMesh.HasBoneData) {
+				if (modelMesh?.HasBoneData == true) {
 
 					#region Create Skin
 
@@ -867,85 +869,54 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 
 					#endregion
 
-					#region Create Model
-					GLTFNode node = new GLTFNode {
-						ThisIndex = currentNodeIndex,
-						Name = model.Name,
-						Mesh = glMesh.ThisIndex,
-						Skin = modelSkin.ThisIndex
-					};
-					modelToNodeMap[model] = node;
-
-					if (JSONData.Materials.Count > 0) {
-						string fullName = model.Textures.Where(texturePath => {
-							if (texturePath != null) {
-								return texturePath == model.ActiveTexture || new FileInfo(texturePath).Name == model.ActiveTexture;
-							} else {
-								return false;
-							}
-						}).FirstOrDefault();
-						if (fullName != null) glMesh.Primitives[0].Material = texFileToIndexMap[fullName];
+					model.ApplyScaling();
+					object rigKey = model.ExportRigGroup ?? model;
+					bool newRig = !rigGroups.TryGetValue(rigKey, out var rig);
+					if (newRig) {
+						var container = new GLTFNode { ThisIndex = currentNodeIndex++, Name = model.Name + " Rig" };
+						container.SetTransform(model.Transform);
+						JSONData.Nodes.Add(container);
+						rig = (container, new Dictionary<string, int>());
+						rigGroups.Add(rigKey, rig);
+						foreach (var bone in modelMesh.AllBones.Values) {
+							rig.joints.Add(bone.Name, currentNodeIndex++);
+							var joint = new GLTFNode { ThisIndex = rig.joints[bone.Name], Name = bone.Name };
+							joint.SetTransform(bone.Transform);
+							JSONData.Nodes.Add(joint);
+						}
+						foreach (var bone in modelMesh.AllBones.Values) {
+							int index = rig.joints[bone.Name];
+							var parent = bone.Parent == null ? container : JSONData.Nodes[rig.joints[bone.Parent.Name]];
+							parent.Children.Add(index);
+						}
 					}
+					modelSkin.Skeleton = rig.joints[modelMesh.Skeleton.Name];
+					foreach (string name in modelMesh.BoneNames.Concat(modelMesh.ExtraBoneNames).Where(name => name != null)) {
+						int joint = rig.joints[name];
+						modelSkin.Joints.Add(joint);
+						armatureToNodeMap[modelMesh.AllBones[name]] = JSONData.Nodes[joint];
+					}
+					var meshNode = new GLTFNode {
+						ThisIndex = currentNodeIndex++, Name = model.Name, Mesh = glMesh.ThisIndex, Skin = modelSkin.ThisIndex
+					};
+					JSONData.Nodes.Add(meshNode);
+					rig.container.Children.Add(meshNode.ThisIndex);
+					modelToNodeMap[model] = rig.container;
+					if (newRig) boneToNodeIndex = rig.joints;
+				} else {
+					var node = new GLTFNode { ThisIndex = currentNodeIndex++, Name = model.Name, Mesh = glMesh?.ThisIndex ?? -1 };
 					model.ApplyScaling();
 					node.SetTransform(model.Transform);
 					JSONData.Nodes.Add(node);
-					currentNodeIndex++;
-					#endregion
-
-					#region Create Bone Nodes
-					int nodeIndexAtInstantiation = currentNodeIndex;
-					foreach (string boneName in modelMesh.BoneNames) {
-						if (boneName == null) continue;
-						Armature armature = modelMesh.AllBones[boneName];
-						GLTFNode nodeForThisBone = new GLTFNode {
-							ThisIndex = currentNodeIndex,
-							Name = boneName,
-							Children = armature.GetChildIndices(nodeIndexAtInstantiation).ToList()
-						};
-						nodeForThisBone.SetTransform(armature.Transform);
-						boneToNodeIndex[boneName] = nodeForThisBone.ThisIndex;
-
-						if (boneName == "%ROOT%") {
-							// This is the root bone.
-							// Add the mesh reference.
-							node.Children = new List<int> { nodeForThisBone.ThisIndex };
-							modelSkin.Skeleton = nodeForThisBone.ThisIndex;
-						}
-						modelSkin.Joints.Add(nodeForThisBone.ThisIndex);
-						JSONData.Nodes.Add(nodeForThisBone);
-						armatureToNodeMap[armature] = nodeForThisBone;
-						currentNodeIndex++;
-					}
-
-					foreach (string boneName in modelMesh.ExtraBoneNames) {
-						Armature armature = modelMesh.AllBones[boneName];
-						GLTFNode nodeForThisBone = new GLTFNode {
-							ThisIndex = currentNodeIndex,
-							Name = boneName,
-							Children = armature.GetChildIndices(nodeIndexAtInstantiation).ToList()
-						};
-						nodeForThisBone.SetTransform(armature.Transform);
-						boneToNodeIndex[boneName] = nodeForThisBone.ThisIndex;
-
-						if (boneName == "%ROOT%") {
-							// This is the root bone.
-							// Add the mesh reference.
-							node.Children = new List<int> { nodeForThisBone.ThisIndex };
-							modelSkin.Skeleton = nodeForThisBone.ThisIndex;
-						}
-						modelSkin.Joints.Add(nodeForThisBone.ThisIndex);
-						JSONData.Nodes.Add(nodeForThisBone);
-						armatureToNodeMap[armature] = nodeForThisBone;
-						currentNodeIndex++;
-					}
-					#endregion
-
+					modelToNodeMap[model] = node;
+					if (!string.IsNullOrEmpty(model.RawName)) boneToNodeIndex[model.RawName] = node.ThisIndex;
 				}
 				#endregion
 
 				#region Append Animations (for rigs)
 				// ok so basically animations are retarded
 				foreach (Animation anim in model.Animations) {
+					if (boneToNodeIndex.Count == 0) break;
 					animationSamplerIndex = 0;
 
 					IReadOnlyList<Keyframe> ordered = anim.OrderedKeyframes;
@@ -1182,55 +1153,25 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 
 					#endregion
 
-					JSONData.Animations.Add(glAnim);
-				}
-				
-				#endregion
-
-				#region Create Object (for static)
-				if (!modelMesh.HasBoneData) {
-					GLTFNode node = new GLTFNode {
-						ThisIndex = currentNodeIndex,
-						Name = model.Name,
-						Mesh = glMesh.ThisIndex
-					};
-					if (JSONData.Materials.Count > 0) {
-						if (!meshesWithDummyMaterials.ContainsKey(model.Mesh)) {
-							// Real Material
-							string fullName = model.Textures.Count == 1 ? model.Textures.First() : model.Textures.Where(texturePath => {
-								if (texturePath != null) {
-									return new FileInfo(texturePath).Name == model.ActiveTexture;
-								} else {
-									return false;
-								}
-							}).FirstOrDefault();
-							if (fullName != null) {
-								glMesh.Primitives[0].Material = texFileToIndexMap[fullName];
-							} else {
-								// XanLogger.WriteLine("A texture whose index (not necessarily the filename even if it is the name of a file) was " + model.ActiveTexture + " was not found", color: Color.Red);
-								GLTFMaterial dummyMtl = new GLTFMaterial {
-									PBRMetallicRoughness = null,
-									ThisIndex = totalMaterialCount,
-									Name = "dummymtl-" + model.Mesh.Name
-								};
-								meshesWithDummyMaterials[model.Mesh] = dummyMtl;
-								glMesh.Primitives[0].Material = dummyMtl.ThisIndex;
-								JSONData.Materials.Add(dummyMtl);
-							}
-						} else {
-							// Dummy Material
-							glMesh.Primitives[0].Material = meshesWithDummyMaterials[model.Mesh].ThisIndex;
+					if (glAnim.Channels.Count > 0) {
+						if (!animationsByName.TryGetValue(glAnim.Name, out GLTFAnimation clip)) {
+							clip = new GLTFAnimation { Name = glAnim.Name };
+							animationsByName.Add(glAnim.Name, clip);
+							JSONData.Animations.Add(clip);
+						}
+						foreach (var channel in glAnim.Channels) {
+							if (clip.Channels.Any(c => c.Target.Node == channel.Target.Node && c.Target.Path == channel.Target.Path))
+								continue;
+							int sampler = channel.Sampler;
+							channel.Sampler = clip.Samplers.Count;
+							clip.Samplers.Add(glAnim.Samplers[sampler]);
+							clip.Channels.Add(channel);
 						}
 					}
-					model.ApplyScaling();
-					node.SetTransform(model.Transform);
-					JSONData.Nodes.Add(node);
-					modelToNodeMap[model] = node;
-					currentNodeIndex++;
 				}
+
 				#endregion
 
-				currentModelIndex++;
 			}
 
 			#region Attach Models To Nodes
@@ -1246,7 +1187,8 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 					}
 					GLTFNode associatedNode = modelToNodeMap[model];
 					GLTFNode attachmentBoneNode = armatureToNodeMap[model.AttachmentNode];
-					attachmentBoneNode.Children.Add(associatedNode.ThisIndex);
+					if (!attachmentBoneNode.Children.Contains(associatedNode.ThisIndex))
+						attachmentBoneNode.Children.Add(associatedNode.ThisIndex);
 					XanLogger.WriteLine("Parented model [" + model.Name + "] to node [" + model.AttachmentNode.Name + "]", XanLogger.TRACE);
 				} else if (model.AttachmentModel != null) {
 					// Attachment takes precedence over this. Only deal with this condition if the first one doesn't happen.
@@ -1256,7 +1198,8 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 					if (hasParent && hasChild) {
 						GLTFNode associatedParentNode = modelToNodeMap[parent];
 						GLTFNode associatedNode = modelToNodeMap[model];
-						associatedParentNode.Children.Add(associatedNode.ThisIndex);
+						if (!associatedParentNode.Children.Contains(associatedNode.ThisIndex))
+							associatedParentNode.Children.Add(associatedNode.ThisIndex);
 						XanLogger.WriteLine("Parented model [" + model.Name + "] to model [" + model.AttachmentModel.Name + "]", XanLogger.TRACE);
 					} else {
 						XanLogger.WriteLine("WARNING: Model [" + model.Name + "] (which " + (hasChild ? "DOES" : "DOES NOT") + " exist) wants to attach to model [" + parent.Name + "] (which " + (hasParent ? "DOES" : "DOES NOT") + " exist)", XanLogger.DEBUG);
@@ -1269,17 +1212,26 @@ namespace ThreeRingsSharp.XansData.IO.GLTF {
 
 			#region Instantiate Scene & Buffer Refs
 
+			var children = new HashSet<int>(JSONData.Nodes.SelectMany(node => node.Children));
 			GLTFScene mainScene = new GLTFScene {
 				Name = "Scene",
-				Nodes = new List<int>(currentModelIndex)
+				Nodes = JSONData.Nodes.Select(node => node.ThisIndex).Where(index => !children.Contains(index)).ToList()
 			};
-			for (int idx = 0; idx < currentModelIndex; idx++) {
-				mainScene.Nodes.Add(idx);
+			if (ConfigReferenceBootstrapper.InstalledReferences != null) {
+				// Clyde uses Z-up. Rotate the scene once for glTF's Y-up axis.
+				var axis = new GLTFNode {
+					ThisIndex = JSONData.Nodes.Count,
+					Name = "Clyde Scene",
+					Rotation = new[] { -0.70710678f, 0f, 0f, 0.70710678f },
+					Children = mainScene.Nodes
+				};
+				JSONData.Nodes.Add(axis);
+				mainScene.Nodes = new List<int> { axis.ThisIndex };
 			}
 			JSONData.Scenes.Add(mainScene);
 
 			// Add the null spacing as mandated by gltf standards.
-			int bytesToAdd = binBuffer.Count % 4;
+			int bytesToAdd = (4 - binBuffer.Count % 4) % 4;
 			for (int idx = 0; idx < bytesToAdd; idx++) binBuffer.Add(0);
 
 			// Add the length value. Subtract 8 because the length does not include the header (which is part of binBuffer's data, and needs to be removed)

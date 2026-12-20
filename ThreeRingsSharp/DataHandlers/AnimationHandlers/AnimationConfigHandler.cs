@@ -1,8 +1,9 @@
-﻿using com.threerings.config;
+using com.threerings.config;
 using com.threerings.expr;
 using com.threerings.expr.util;
 using com.threerings.math;
 using com.threerings.opengl.model.config;
+using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Drawing;
@@ -15,6 +16,32 @@ using ThreeRingsSharp.XansData.Extensions;
 
 namespace ThreeRingsSharp.DataHandlers.AnimationHandlers {
 	public static class AnimationConfigHandler {
+		internal static string ExportClip { get; set; }
+		internal static Action<string, string> ReportExportFailure { get; set; }
+
+		internal static void HandleMapping(ArticulatedConfig.AnimationMapping mapping, List<Model3D> models, ArticulatedConfig source) {
+			if (ExportClip != null && mapping.name != ExportClip) return;
+			var reference = mapping.animation;
+			if (reference == null || !reference.IsFileReference()) return;
+
+			int[] counts = ReportExportFailure == null ? null : models.Select(model => model.Animations.Count).ToArray();
+			try {
+				if (reference.ResolveFile() is AnimationConfig animation) {
+					SKAnimatorToolsProxy.SetProgressState(ProgressBarState.ExtraWork);
+					HandleAnimationImplementation(reference, mapping.name, animation, animation.implementation, models, source);
+				}
+			} catch (Exception error) when (ReportExportFailure != null && !(error is OutOfMemoryException)) {
+				// A sequential clip can append tracks before a later component fails.
+				for (int i = 0; i < models.Count; i++) {
+					var animations = models[i].Animations;
+					animations.RemoveRange(counts[i], animations.Count - counts[i]);
+				}
+				ReportExportFailure(mapping.name, $"{reference.getName()}: {error.Message}");
+				XanLogger.WriteLine(error.ToString(), XanLogger.DEBUG);
+			} finally {
+				SKAnimatorToolsProxy.SetProgressState(ProgressBarState.OK);
+			}
+		}
 
 		private const string ERR_IMPL_NOT_SUPPORTED = "AnimationConfig type [{0}] is not yet supported!";
 
@@ -36,6 +63,8 @@ namespace ThreeRingsSharp.DataHandlers.AnimationHandlers {
 			if (animationImplementation is AnimationConfig.Derived derived) {
 				animationImplementation = Dereference(derived);
 			}
+			if (animationImplementation == null)
+				throw new InvalidDataException("An animation reference did not resolve to an implementation.");
 
 			object nodeValue = srcConfig.getArguments().get("Node");
 			object speedValue = srcConfig.getArguments().get("Speed");
@@ -49,15 +78,17 @@ namespace ThreeRingsSharp.DataHandlers.AnimationHandlers {
 
 				// As OOO says:
 				// The transforms for each target, each frame.
-				Transform3D[][] transforms = imported.transforms;
+				var bind = new Dictionary<string, Transform3D>();
+				CollectBindTransforms(source.root, bind);
+				var rest = imported.targets.Select(target => bind.TryGetValue(target, out Transform3D transform)
+					? transform : new Transform3D()).ToArray();
+				Transform3D[][] transforms = imported.getModifiedTransforms(rest);
 
 				// So presumably this means that
 				// First dimension is the frame number, second dimension is the transform for each target.
-				float fps = imported.rate;
-
-				if (argumentProvidedSpeed.HasValue) {
-					fps *= argumentProvidedSpeed.Value;
-				}
+				float fps = imported.rate * (argumentProvidedSpeed ?? imported.speed);
+				if (float.IsNaN(fps) || float.IsInfinity(fps) || fps <= 0)
+					throw new InvalidDataException("The imported clip has an invalid sample rate.");
 
 				Animation animation = new Animation(name);
 				int numIterations = transforms.Length;
@@ -66,40 +97,25 @@ namespace ThreeRingsSharp.DataHandlers.AnimationHandlers {
 
 				SKAnimatorToolsProxy.IncrementEnd(numIterations);
 				for (int frameIndex = 0; frameIndex < numIterations; frameIndex++) {
-					Transform3D[] targetFrames = transforms[frameIndex];
+					int sourceFrame = frameIndex;
+					Transform3D[] targetFrames = transforms[sourceFrame];
 					Animation.Keyframe keyframe = new Animation.Keyframe();
 					for (int targetIndex = 0; targetIndex < imported.targets.Length; targetIndex++) {
 						string target = imported.targets[targetIndex];
 						Transform3D transform = targetFrames[targetIndex];
 
-						// Catch case: Might be null.
-						// Since I'm hellbent on doing things oddly for this part of the program, I'll manually interpolate lol
 						if (transform == null) {
-							Transform3D nextTransform = null;
-							Transform3D previousTransform = null;
-							int prevIndex = 0;
-							int nextIndex = 0;
-							// Start at 1 because if there's a single frame gap, then the result of ^ will be 2
-							// And then this will count as frame 1 instead of 0, causing 1/2 or 0.5.
-							for (int aheadIndex = 0; aheadIndex < numIterations; aheadIndex++) {
-								if (aheadIndex > frameIndex) {
-									nextTransform = transforms[aheadIndex][targetIndex];
-									if (nextTransform != null) {
-										nextIndex = aheadIndex;
-									}
-								} else {
-									Transform3D prev = transforms[aheadIndex][targetIndex];
-									if (prev != null) {
-										previousTransform = prev;
-										prevIndex = aheadIndex;
-									}
-								}
-							}
-
-							int max = nextIndex - prevIndex;
-							for (float progress = 0; progress < max; progress++) {
-								int trsIndex = prevIndex + (int)progress + 1;
-								transforms[trsIndex][targetIndex] = previousTransform.lerp(nextTransform, progress / max);
+							int previous = sourceFrame - 1;
+							int next = sourceFrame + 1;
+							while (previous >= 0 && transforms[previous][targetIndex] == null) previous--;
+							while (next < numIterations && transforms[next][targetIndex] == null) next++;
+							if (previous >= 0 && next < numIterations) {
+								transform = transforms[previous][targetIndex].lerp(transforms[next][targetIndex],
+									(float)(sourceFrame - previous) / (next - previous));
+							} else if (previous >= 0) {
+								transform = transforms[previous][targetIndex];
+							} else {
+								transform = next < numIterations ? transforms[next][targetIndex] : rest[targetIndex];
 							}
 						}
 
@@ -187,6 +203,11 @@ namespace ThreeRingsSharp.DataHandlers.AnimationHandlers {
 		/// </summary>
 		/// <param name="derived">The derived animation implementation to get a real animation from.</param>
 		/// <returns></returns>
+		private static void CollectBindTransforms(ArticulatedConfig.Node node, Dictionary<string, Transform3D> bind) {
+			if (!string.IsNullOrEmpty(node.name)) bind[node.name] = node.transform;
+			foreach (var child in node.children) CollectBindTransforms(child, bind);
+		}
+
 		private static AnimationConfig.Implementation Dereference(AnimationConfig.Derived derived) {
 			if (!derived.animation.IsFileReference()) {
 				XanLogger.WriteLine("Cannot access animations from configs yet. This requires a direct file reference.", XanLogger.DEBUG, System.Drawing.Color.Orange);

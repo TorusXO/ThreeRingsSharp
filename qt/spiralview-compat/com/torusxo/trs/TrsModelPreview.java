@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -25,12 +26,18 @@ import com.samskivert.swing.GroupLayout;
 
 import com.threerings.config.ConfigReference;
 import com.threerings.math.Box;
+import com.threerings.opengl.geometry.config.GeometryConfig.AttributeArrayConfig;
+import com.threerings.opengl.geometry.config.GeometryConfig.IndexedStored;
+import com.threerings.opengl.geometry.config.GeometryConfig.SkinnedIndexedStored;
+import com.threerings.opengl.material.config.MaterialConfig;
 import com.threerings.opengl.model.Animation;
 import com.threerings.opengl.model.Model;
 import com.threerings.opengl.model.config.AnimationConfig;
 import com.threerings.opengl.model.config.ArticulatedConfig;
 import com.threerings.opengl.camera.OrbitCameraHandler;
 import com.threerings.opengl.model.config.ModelConfig;
+import com.threerings.opengl.model.config.StaticConfig;
+import com.threerings.opengl.model.config.StaticSetConfig;
 import com.threerings.opengl.model.tools.ModelViewer;
 
 /**
@@ -190,6 +197,8 @@ public final class TrsModelPreview extends ModelViewer
   {
     _active = request;
     _fitPasses = 0;
+    _fitPending = false;
+    _lastVisibleDistance = 0F;
     _activeRendered = false;
     _clipAnimation = null;
     _framesSinceReport = 0;
@@ -211,7 +220,7 @@ public final class TrsModelPreview extends ModelViewer
       impl.model = new ConfigReference<ModelConfig>(resourcePath);
       ModelConfig config = new ModelConfig(impl);
       config.init(_cfgmgr);
-      ModelConfig display = config;
+      ModelConfig display = modelDisplay(config, request.clip.isEmpty());
       Model attachment = null;
       String attachmentBone = null;
       if (!request.clip.isEmpty() && !(config.getOriginal() instanceof ArticulatedConfig)) {
@@ -233,8 +242,15 @@ public final class TrsModelPreview extends ModelViewer
       if (previous != null) {
         previous.removeListener(this);
       }
+      // Articulated implementations can retain their posed nodes and attachment transforms
+      // when reconfigured. Replace the scene model while keeping the live renderer.
+      Model replacement = new Model(this, display);
+      _model.removeObserver(this);
+      _scene.remove(_model);
+      _model = replacement;
+      _model.addObserver(this);
       display.addListener(this);
-      _model.setConfig(display);
+      _scene.add(_model);
       _model.reset();
       if (attachment != null) {
         _model.attach(attachmentBone, attachment);
@@ -242,19 +258,20 @@ public final class TrsModelPreview extends ModelViewer
           " bone=" + attachmentBone + " model=" + resourcePath);
       }
       if (!request.clip.isEmpty()) {
-        if (!request.clip.matches("[A-Za-z0-9_/-]+") || request.clip.contains("..")) {
+        boolean mapped = request.clip.startsWith("mapped:");
+        if (!mapped && (!request.clip.matches("[A-Za-z0-9_/-]+") || request.clip.contains(".."))) {
           throw new IllegalArgumentException("Invalid animation name: " + request.clip);
         }
-        String clipPath = "character/pc/" + request.clip + ".dat";
+        String clipPath = mapped ? request.clip.substring("mapped:".length()) : "character/pc/" + request.clip + ".dat";
         _model.stopAllAnimations();
-        _clipAnimation = _model.createAnimation(new ConfigReference<AnimationConfig>(clipPath));
+        _clipAnimation = mapped ? _model.getAnimation(clipPath) :
+          _model.createAnimation(new ConfigReference<AnimationConfig>(clipPath));
         if (_clipAnimation == null) {
           throw new IllegalArgumentException("Animation is unavailable for this model: " + clipPath);
         }
-        _clipAnimation.start();
         System.out.println("TRS_PREVIEW_ANIMATION: " + Instant.now() + " id=" + request.id + " " + clipPath);
       }
-      fitModel();
+      _fitPending = true;
       publish(request, "CONFIGURED", "Waiting for a rendered frame");
       System.out.println("TRS_PREVIEW_MODEL: " + Instant.now() + " id=" + request.id + " " + resourcePath);
     } catch (Exception | LinkageError e) {
@@ -264,12 +281,88 @@ public final class TrsModelPreview extends ModelViewer
     }
   }
 
+  private ModelConfig modelDisplay (ModelConfig config, boolean standalone)
+  {
+    ModelConfig.Implementation original = config.getOriginal();
+    if (original instanceof ArticulatedConfig assembly && assembly.attachments.length > 0 &&
+        (assembly.skin == null || assembly.skin.visible.length == 0) &&
+        Arrays.stream(assembly.animationMappings).anyMatch(mapping -> mapping.startAutomatically)) {
+      // Hold the assembled pose during framing. A selected clip starts once the camera is ready.
+      ArticulatedConfig copy = (ArticulatedConfig)assembly.clone();
+      for (ArticulatedConfig.AnimationMapping mapping : copy.animationMappings) {
+        mapping.startAutomatically = false;
+      }
+      ModelConfig display = new ModelConfig(copy);
+      display.init(config.getConfigManager());
+      return display;
+    }
+    if (!standalone) return config;
+    ModelConfig.MeshSet meshes;
+    String variant = null;
+    boolean selectedDefault = false;
+    if (original instanceof StaticConfig model) {
+      meshes = model.meshes;
+    } else if (original instanceof StaticSetConfig model) {
+      if (model.meshes == null || model.meshes.isEmpty()) return config;
+      selectedDefault = model.model == null || !model.meshes.containsKey(model.model);
+      variant = selectedDefault ? model.meshes.firstKey() : model.model;
+      meshes = model.meshes.get(variant);
+    } else {
+      return config;
+    }
+    boolean skinned = meshes != null && meshes.visible != null && Arrays.stream(meshes.visible)
+      .anyMatch(mesh -> mesh != null && mesh.geometry instanceof SkinnedIndexedStored);
+    if (!skinned && !selectedDefault) {
+      return config;
+    }
+
+    // A standalone part has no bone matrices. Show its bind pose using the ordinary material pass.
+    ModelConfig.Imported copy = (ModelConfig.Imported)original.clone();
+    if (copy instanceof StaticSetConfig model) model.model = variant;
+    if (!skinned) {
+      ModelConfig display = new ModelConfig(copy);
+      display.init(config.getConfigManager());
+      return display;
+    }
+    ModelConfig.MeshSet displayMeshes = copy instanceof StaticConfig model ? model.meshes :
+      ((StaticSetConfig)copy).meshes.get(((StaticSetConfig)copy).model);
+    for (ModelConfig.VisibleMesh mesh : displayMeshes.visible) {
+      if (mesh == null || !(mesh.geometry instanceof SkinnedIndexedStored skin)) continue;
+      AttributeArrayConfig[] attributes = Arrays.stream(skin.vertexAttribArrays)
+        .filter(array -> !"boneIndices".equals(array.name) && !"boneWeights".equals(array.name))
+        .toArray(AttributeArrayConfig[]::new);
+      mesh.geometry = new IndexedStored(skin.bounds, skin.mode, attributes, skin.texCoordArrays,
+        skin.colorArray, skin.normalArray, skin.vertexArray, skin.start, skin.end, skin.indices);
+    }
+    for (ModelConfig.Imported.MaterialMapping mapping : copy.materialMappings) {
+      if (mapping.material == null) continue;
+      String name = mapping.material.getName();
+      if (!name.startsWith("Model/Skinned/")) continue;
+      String standaloneName = "Model/" + name.substring("Model/Skinned/".length());
+      if (_cfgmgr.getConfig(MaterialConfig.class, standaloneName) == null) {
+        standaloneName = name.contains("Masked") ? "Model/Two-Sided/Masked (Soft)" : "Model/Two-Sided/Opaque";
+      }
+      ConfigReference<MaterialConfig> material = new ConfigReference<>(standaloneName);
+      material.getArguments().putAll(mapping.material.getArguments());
+      mapping.material = material;
+    }
+    ModelConfig display = new ModelConfig(copy);
+    display.init(config.getConfigManager());
+    System.out.println("TRS_PREVIEW_BIND_POSE: drawing standalone skinned parts without an armature");
+    return display;
+  }
+
   @Override
   protected void updateView (float elapsed)
   {
     super.updateView(elapsed);
-    if (_clipAnimation != null && !_clipAnimation.isPlaying()) {
+    if (_clipAnimation != null && !_clipAnimation.isPlaying() &&
+        (_activeRendered || (_active != null && elapsedMs(_active) >= 2000L))) {
       _clipAnimation.start();
+    }
+    if (_fitPending) {
+      _fitPending = false;
+      fitModel(_model.getConfig());
     }
   }
 
@@ -295,14 +388,26 @@ public final class TrsModelPreview extends ModelViewer
       if (_reportedRequestId == request.id) {
         return;
       }
+      if (_fitPending) return;
       _model.updateBounds();
       Box bounds = _model.getBounds();
       if (bounds != null && !bounds.isEmpty() && _canvas.getWidth() > 0 && _canvas.getHeight() > 0) {
         BufferedImage frame = createSnapshot();
         FrameMetrics metrics = measureFrame(frame);
         float coverage = metrics.coverage;
+        OrbitCameraHandler camera = (OrbitCameraHandler)_camhand;
+        if (coverage > 0F) {
+          _lastVisibleDistance = camera.getCoords().distance;
+          _lastVisibleTargetZ = camera.getTarget().z;
+        } else if (_lastVisibleDistance > 0F) {
+          // If tightening the framing clipped a thin or offset part, restore the last visible camera.
+          camera.getCoords().distance = _lastVisibleDistance;
+          camera.getTarget().z = _lastVisibleTargetZ;
+          _lastVisibleDistance = 0F;
+          _fitPasses = 3;
+          return;
+        }
         if (coverage > 0F && _fitPasses < 3 && (coverage < 0.42F || coverage > 0.75F)) {
-          OrbitCameraHandler camera = (OrbitCameraHandler)_camhand;
           float oldDistance = camera.getCoords().distance;
           float newDistance = Math.max(0.35F, Math.min(100F, oldDistance * coverage / 0.58F));
           if (Math.abs(newDistance - oldDistance) > 0.02F) {
@@ -314,7 +419,6 @@ public final class TrsModelPreview extends ModelViewer
           }
         }
         if (coverage > 0F && _fitPasses < 3 && Math.abs(metrics.centerY - 0.5F) > 0.05F) {
-          OrbitCameraHandler camera = (OrbitCameraHandler)_camhand;
           float shift = (0.5F - metrics.centerY) * camera.getCoords().distance * 0.8F;
           camera.getTarget().z += shift;
           _fitPasses++;
@@ -383,13 +487,24 @@ public final class TrsModelPreview extends ModelViewer
     return metrics;
   }
 
-  private void fitModel ()
+  private void fitModel (ModelConfig display)
   {
     if (_model == null) {
       return;
     }
     _model.updateBounds();
     Box bounds = _model.getBounds();
+    // Sound emitters and other attachments can enlarge the scene bounds far beyond the visible skin.
+    if (display.getOriginal() instanceof ArticulatedConfig articulated &&
+        articulated.skin != null && articulated.skin.bounds != null && !articulated.skin.bounds.isEmpty()) {
+      Box skin = articulated.skin.bounds;
+      float skinSize = skin.getLongestEdge();
+      if (skinSize > 0F && Float.isFinite(skinSize) &&
+          (bounds == null || bounds.isEmpty() || bounds.getLongestEdge() > 5F * skinSize)) {
+        bounds = skin;
+        System.out.println("TRS_PREVIEW_FIT_SKIN: using visible skin instead of attachment bounds");
+      }
+    }
     if (bounds == null || bounds.isEmpty()) {
       return;
     }
@@ -524,6 +639,9 @@ public final class TrsModelPreview extends ModelViewer
   private Request _active;
   private long _reportedRequestId;
   private int _fitPasses;
+  private boolean _fitPending;
+  private float _lastVisibleDistance;
+  private float _lastVisibleTargetZ;
   private boolean _activeRendered;
   private long _lastFrameNanos;
   private Animation _clipAnimation;

@@ -6,11 +6,13 @@ using System.Collections.Generic;
 using System.IO;
 using System.Windows.Forms;
 using ThreeRingsSharp.DataHandlers.Model;
+using ThreeRingsSharp.DataHandlers.Parameters;
 using com.threerings.opengl.model;
 using ThreeRingsSharp.Utility;
 using ThreeRingsSharp.Utility.Interface;
 using ThreeRingsSharp.XansData;
 using ThreeRingsSharp.XansData.Exceptions;
+using ThreeRingsSharp.XansData.XML.ConfigReferences;
 using com.threerings.projectx.config;
 
 namespace ThreeRingsSharp.DataHandlers {
@@ -56,6 +58,11 @@ namespace ThreeRingsSharp.DataHandlers {
 			}
 
 			ModelConfigHandler.SetupCosmeticInformation(model, currentDataTreeObject, useImplementation);
+			if (ConfigReferenceBootstrapper.InstalledReferences != null) {
+				var arguments = extraData != null && extraData.TryGetValue("DirectArgs", out object provided)
+					? provided as Dictionary<string, dynamic> : null;
+				ModelPropertyUtility.ApplySurfaceArguments(model, arguments ?? new Dictionary<string, dynamic>());
+			}
 
 			SKAnimatorToolsProxy.IncrementProgress(); // Got model display data.
 														 // Next one is to load the data.

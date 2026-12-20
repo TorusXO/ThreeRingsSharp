@@ -9,6 +9,7 @@ using ThreeRingsSharp.Utility;
 using ThreeRingsSharp.Utility.Interface;
 using ThreeRingsSharp.XansData;
 using ThreeRingsSharp.XansData.Extensions;
+using ThreeRingsSharp.XansData.XML.ConfigReferences;
 using static com.threerings.opengl.model.config.ArticulatedConfig;
 using static com.threerings.opengl.model.config.ModelConfig;
 
@@ -40,6 +41,8 @@ namespace ThreeRingsSharp.DataHandlers.Model {
 			Dictionary<string, Armature> allInstantiatedArmatures = new Dictionary<string, Armature>();
 
 			List<Model3D> allModelsAndNodes = new List<Model3D>();
+			bool headless = ConfigReferenceBootstrapper.InstalledReferences != null;
+			object rigGroup = headless ? new object() : null;
 
 			// 1
 			SKAnimatorToolsProxy.IncrementProgress();
@@ -63,6 +66,7 @@ namespace ThreeRingsSharp.DataHandlers.Model {
 
 
 				if (meshToModel.Mesh.HasBoneData) {
+					meshToModel.ExportRigGroup = rigGroup;
 					XanLogger.WriteLine("Model has bone data, setting that up.", XanLogger.TRACE);
 					// meshToModel.Mesh.SetBones(model.root);
 					// ^ now called by GetGeometryInformation
@@ -81,14 +85,24 @@ namespace ThreeRingsSharp.DataHandlers.Model {
 
 			SKAnimatorToolsProxy.IncrementEnd(GetNodeCount(model.root));
 			Dictionary<string, Model3D> nodeModels = new Dictionary<string, Model3D>();
-			RecursivelyIterateNodes(baseModel, model, sourceFile, model.root, modelCollection, globalTransform, globalTransform, nodeModels, fullDepthName);
+			if (headless) {
+				BuildLocalNodes(baseModel, model.root, modelCollection, globalTransform, null, allInstantiatedArmatures, nodeModels, fullDepthName);
+			} else {
+				RecursivelyIterateNodes(baseModel, model, sourceFile, model.root, modelCollection, globalTransform, globalTransform, nodeModels, fullDepthName);
+			}
 			allModelsAndNodes.AddRange(nodeModels.Values);
 
 			SKAnimatorToolsProxy.SetProgressState(ProgressBarState.ExtraWork);
 			SKAnimatorToolsProxy.IncrementEnd(model.attachments.Length);
 
 			foreach (Attachment attachment in model.attachments) {
-				List<Model3D> attachmentModels = ConfigReferenceUtil.HandleConfigReference(sourceFile, attachment.model, modelCollection, dataTreeParent, globalTransform);
+				bool hasBone = allInstantiatedArmatures.TryGetValue(attachment.node ?? string.Empty, out Armature attachmentBone);
+				bool hasModel = nodeModels.TryGetValue(attachment.node ?? string.Empty, out Model3D attachmentNode);
+				var attachmentTransform = attachment.transform ?? new Transform3D();
+				Transform3D importTransform = headless
+					? hasBone || hasModel ? attachmentTransform : globalTransform.compose(attachmentTransform)
+					: globalTransform;
+				List<Model3D> attachmentModels = ConfigReferenceUtil.HandleConfigReference(sourceFile, attachment.model, modelCollection, dataTreeParent, importTransform);
 				if (attachmentModels == null) {
 					SKAnimatorToolsProxy.IncrementProgress();
 					continue; // A lot of attachments have null models and I'm not sure why.
@@ -104,6 +118,12 @@ namespace ThreeRingsSharp.DataHandlers.Model {
 
 				SKAnimatorToolsProxy.IncrementEnd(attachmentModels.Count);
 				foreach (Model3D referencedModel in attachmentModels) {
+					if (headless) {
+						if (referencedModel.AttachmentNode != null || referencedModel.AttachmentModel != null) continue;
+						if (hasBone) referencedModel.AttachmentNode = attachmentBone;
+						else if (hasModel) referencedModel.AttachmentModel = attachmentNode;
+						continue;
+					}
 					referencedModel.Transform.composeLocal(attachment.transform);
 					if (allInstantiatedArmatures.ContainsKey(attachment.node ?? string.Empty)) {
 						referencedModel.AttachmentNode = allInstantiatedArmatures[attachment.node];
@@ -141,20 +161,41 @@ namespace ThreeRingsSharp.DataHandlers.Model {
 
 			SKAnimatorToolsProxy.IncrementEnd(model.animationMappings.Length);
 			foreach (AnimationMapping animationMapping in model.animationMappings) {
-				ConfigReference animationRef = animationMapping.animation;
-				if (animationRef.IsFileReference()) {
-					object animationObj = animationRef.ResolveFile();
-					if (animationObj is AnimationConfig animation) {
-						SKAnimatorToolsProxy.SetProgressState(ProgressBarState.ExtraWork);
-						AnimationConfigHandler.HandleAnimationImplementation(animationRef, animationMapping.name, animation, animation.implementation, allModelsAndNodes, model);
-						SKAnimatorToolsProxy.SetProgressState(ProgressBarState.OK);
-					}
-				}
+				AnimationConfigHandler.HandleMapping(animationMapping, allModelsAndNodes, model);
 				SKAnimatorToolsProxy.IncrementProgress();
 			}
 
 			// 4
 			SKAnimatorToolsProxy.IncrementProgress();
+		}
+
+		private static void BuildLocalNodes(ModelConfig config, Node node, List<Model3D> models,
+			Transform3D world, Model3D parent, Dictionary<string, Armature> bones,
+			Dictionary<string, Model3D> nodeModels, string prefix) {
+			bones.TryGetValue(node.name, out Armature bone);
+			Model3D current = null;
+			if (node is MeshNode meshNode && meshNode.visible != null) {
+				var visible = meshNode.visible;
+				current = GeometryConfigTranslator.GetGeometryInformation(visible.geometry, prefix + "-MeshNodes[" + node.name + "]");
+				var texture = ModelPropertyUtility.FindTexturesAndActiveFromDirects(config, visible.texture);
+				current.Textures.SetFrom(texture.Item1);
+				current.ActiveTexture = texture.Item2;
+				current.ActiveTextureChoice = texture.Item3;
+			} else if (bone == null) {
+				current = Model3D.NewEmpty();
+			}
+			if (current != null) {
+				current.Name = prefix + "/" + node.name;
+				current.RawName = bone == null ? node.name : null;
+				current.AttachmentNode = bone;
+				current.AttachmentModel = bone == null ? parent : null;
+				current.Transform = bone != null ? new Transform3D() :
+					parent != null ? node.transform.Clone() : world.compose(node.transform);
+				nodeModels[node.name] = current;
+				models.Add(current);
+			}
+			foreach (Node child in node.children)
+				BuildLocalNodes(config, child, models, world, current ?? parent, bones, nodeModels, prefix);
 		}
 
 		/// <summary>

@@ -41,6 +41,15 @@ if ($LASTEXITCODE) { throw 'Recipe compatibility shim failed to compile' }
 & "$JdkDirectory/bin/jar.exe" --create --file "$dest/backend/recipe-compat.jar" -C "$build/recipe-compat" .
 if ($LASTEXITCODE) { throw 'Recipe compatibility packaging failed' }
 Copy-Item -LiteralPath "$build/ThreeRingsStudio.exe" -Destination $dest
+dotnet build "$PSScriptRoot/legacy-animation/LegacyAnimation.csproj" -c Release --artifacts-path "$build/dotnet" -o "$build/legacy" --nologo
+if ($LASTEXITCODE) { throw 'Legacy C# exporter build failed' }
+New-Item -ItemType Directory -Force "$dest/backend/legacy" | Out-Null
+Get-ChildItem -LiteralPath "$build/legacy" -File | Where-Object {
+    $_.Extension -in @('.exe', '.dll', '.config') -or $_.Name -match '-(LICENSE|NOTICES)\.'
+} |
+    Copy-Item -Destination "$dest/backend/legacy"
+Copy-Item -LiteralPath "$PSScriptRoot/legacy-animation/import_legacy_animation.py" -Destination "$dest/backend"
+Copy-Item -LiteralPath "$PSScriptRoot/local_animation.py" -Destination "$dest/backend"
 $backendScripts = @(
     'attach_model_blender.py', 'build_blend.py', 'export_recipes.py', 'import_blender.py',
     'import_scene_blender.py', 'rename_ue_bones.py', 'retarget_ue.py', 'test_scene_blender.py',

@@ -115,7 +115,7 @@ namespace ThreeRingsSharp.XansData.XML.ConfigReferences {
 		/// <returns></returns>
 		public ManagedConfig TryGetReferenceFromName(string targetName) {
 			if (ReferencesByEntryName.ContainsKey(targetName)) return ReferencesByEntryName[targetName];
-			foreach (string cfgName in ValidNames) {
+			foreach (string cfgName in ValidNames ?? Array.Empty<string>()) {
 				Array configContainer = (Array)this[cfgName];
 				ManagedConfig[] container = configContainer.OfType<ManagedConfig>().ToArray();
 				foreach (ManagedConfig cfg in container) {

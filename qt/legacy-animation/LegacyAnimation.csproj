@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <PlatformTarget>x64</PlatformTarget>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../ThreeRingsSharp/**/*.cs"
+             Exclude="../../ThreeRingsSharp/obj/**;../../ThreeRingsSharp/bin/**" />
+    <Reference Include="../../libs/*.dll" />
+    <Reference Include="Microsoft.CSharp" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Numerics" />
+    <Reference Include="System.Windows.Forms" />
+    <PackageReference Include="Microsoft.Bcl.HashCode" Version="1.1.1" GeneratePathProperty="true" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" GeneratePathProperty="true" />
+    <None Include="$(PkgMicrosoft_Bcl_HashCode)/LICENSE.TXT" Link="Microsoft.Bcl.HashCode-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_Bcl_HashCode)/THIRD-PARTY-NOTICES.TXT" Link="Microsoft.Bcl.HashCode-NOTICES.txt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(PkgNewtonsoft_Json)/LICENSE.md" Link="Newtonsoft.Json-LICENSE.md" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

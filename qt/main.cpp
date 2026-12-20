@@ -8,6 +8,7 @@
 #include <QUuid>
 #include <algorithm>
 #include <functional>
+#include <memory>
 
 struct Step { QString title, program; QStringList arguments; int maximumExit = 0; };
 struct SceneIdentity { QString id, title, method; };
@@ -17,6 +18,7 @@ struct SceneIdentity { QString id, title, method; };
 class Studio : public QMainWindow {
     QLineEdit *game, *blender, *java, *archive, *output, *globals, *colorNode, *ueCharacter;
     QTabWidget *tabs;
+    QString localBoneMap;
     QListWidget *levels, *skies, *models, *animations;
     QTreeWidget *modelHierarchy, *modelProperties;
     QComboBox *modelVariant;
@@ -33,12 +35,21 @@ class Studio : public QMainWindow {
     QProgressBar *progress;
     QProcess process;
     QProcess *inspectProcess = nullptr;
+    QProcess *modelScan = nullptr;
+    bool mappedAnimations = false;
+    QSet<QString> legacyClips;
+    std::unique_ptr<QTemporaryDir> legacyWorkspace;
     QProcess *previewProcess = nullptr;
     QWidget *previewHost = nullptr;
     QLabel *previewPlaceholder = nullptr;
     QLabel *animationPreview = nullptr;
     QLabel *activePreview = nullptr, *activePreviewState = nullptr;
     QProcess *catalogProcess = nullptr;
+    QLineEdit *animationFilter = nullptr;
+    QLabel *animationModel = nullptr;
+    QPushButton *animationExportButton = nullptr, *animationPlay = nullptr;
+    QAction *exportSingleAction = nullptr;
+    QString catalogModel, requestedPreviewClip;
     QCheckBox *attachModel = nullptr;
     QTimer *previewPollTimer = nullptr;
     QImage previewImage;
@@ -112,6 +123,7 @@ class Studio : public QMainWindow {
     }
     void setExportButtonsEnabled(bool enabled) {
         for(auto button:exportButtons)button->setEnabled(enabled);
+        updateAnimationControls();
     }
     void reportAnimationMessage(const QString &message) {
         status->setText(message);
@@ -170,15 +182,43 @@ class Studio : public QMainWindow {
         }
         return {id,sceneNames.value(id),method};
     }
+    static QString exportSlug(QString name, qsizetype maximum) {
+        name = name.toLower().replace(QRegularExpression("[^a-z0-9]+"), "-").left(maximum);
+        while (name.endsWith('-')) name.chop(1);
+        return name;
+    }
+    static QString modelExportTitle(const QString &source, const QString &resourceRoot = {}) {
+        const QFileInfo model(source);
+        QStringList folders{model.dir().dirName()};
+        if (!resourceRoot.isEmpty()) {
+            QString relative = QDir(resourceRoot).relativeFilePath(model.absoluteFilePath());
+            const QString monsterRoot = "character/npc/monster/";
+            if (relative.startsWith(monsterRoot, Qt::CaseInsensitive)) relative.remove(0, monsterRoot.size());
+            if (!QDir::isAbsolutePath(relative) && !relative.startsWith("../")) {
+                QStringList segments = relative.split('/', Qt::SkipEmptyParts);
+                if (!segments.isEmpty()) segments.removeLast();
+                if (!segments.isEmpty()) folders = segments.mid(qMax<qsizetype>(0, segments.size() - 2));
+            }
+        }
+        const QString file = exportSlug(model.completeBaseName(), 32);
+        const qsizetype folderBudget = file.isEmpty() ? 48 : 47 - file.size();
+        QString folder = exportSlug(folders.last(), folderBudget);
+        if (folders.size() > 1 && folder.size() + 1 < folderBudget) {
+            const QString parent = exportSlug(folders.first(), folderBudget - folder.size() - 1);
+            if (!parent.isEmpty()) folder = folder.isEmpty() ? parent : parent + "-" + folder;
+        }
+        if (folder.isEmpty()) return file;
+        return file.isEmpty() ? folder : folder + "-" + file;
+    }
     static QString prefixFor(const QString &kind,const QString &source,const QString &gamePath,const QString &displayTitle={}) {
         const QString identity=kind=="animation"?QFileInfo(gamePath).absoluteFilePath()+(source.isEmpty()?QString():"|"+source):QFileInfo(source).absoluteFilePath();
         QString slug=kind=="animation"?(displayTitle.isEmpty()?"knight-animations":displayTitle.toLower()):displayTitle.isEmpty()?QFileInfo(source).completeBaseName().toLower():displayTitle.toLower();
         if(kind=="skybox")slug=QFileInfo(source).dir().dirName().toLower()+"-"+slug;
-        slug.replace(QRegularExpression("[^a-z0-9]+"),"-");
-        slug=slug.left(48);while(slug.endsWith('-'))slug.chop(1);
+        slug=exportSlug(slug,48);
         if(slug.isEmpty())slug="source";
         const QString hash=QString::fromLatin1(QCryptographicHash::hash(identity.toUtf8(),QCryptographicHash::Sha256).toHex().left(10));
-        return kind+"-"+slug+"-"+hash;
+        const QString prefix = kind == "legacy" ? QString() : kind + "-";
+        return prefix+slug+"-"+hash;
     }
     QString publishedName(const QString &relative) const {
         const QString file=QFileInfo(relative).fileName();
@@ -212,7 +252,7 @@ class Studio : public QMainWindow {
         }
     }
     void cleanMatchingLegacyScene() {
-        if(mode=="animation")return;
+        if(mode=="animation" || mode=="local")return;
         QFile oldBundle(QDir(selectedOutput).filePath("scene.json"));
         if(!oldBundle.open(QIODevice::ReadOnly))return;
         const QString source=QJsonDocument::fromJson(oldBundle.readAll()).object().value("source").toString();
@@ -280,9 +320,10 @@ class Studio : public QMainWindow {
         tabs->setEnabled(true); progress->setRange(0,1); progress->setValue(success?1:0);progress->setFormat("%p%");
         openResult->setEnabled(success); logFile.close();
         clearStage();
+        legacyWorkspace.reset();
         if(openModelInBlender){
             openModelInBlender=false;
-            if(success && mode=="model" && !QProcess::startDetached(blenderExecutable(),{resultPath}))
+            if(success && (mode=="model" || mode=="local") && !QProcess::startDetached(mode=="local" ? localBlenderExecutable() : blenderExecutable(),{resultPath}))
                 status->setText("Model exported, but Blender could not open it: "+resultPath);
         }
         if(batch) QTimer::singleShot(0,qApp,[success]{QCoreApplication::exit(success?0:1);});
@@ -314,6 +355,7 @@ class Studio : public QMainWindow {
             QString error;
             if(!publish(error)){finish(false,"Export could not replace the selected files: "+error);return;}
             QString message=QString("Export complete — %1 reported limitations. %2").arg(warnings).arg(resultPath);
+            if (mode == "model") message = "Static model exported without rig or animation. " + message;
             if(!ueResultPath.isEmpty())message+="\nUE retarget: "+ueResultPath;
             finish(true,message);return;
         }
@@ -379,6 +421,8 @@ class Studio : public QMainWindow {
         modelSummary->setText(QString("%1  ·  %2 bytes\n%3")
             .arg(info.value("implementation").toString()).arg(info.value("bytes").toInteger())
             .arg(info.value("relativePath").toString()));
+        if (info.value("articulated").toBool())
+            modelSummary->setText(modelSummary->text() + "\nModels exports static geometry only. Check Animations for clip support.");
         for(const QJsonValue &part:info.value("hierarchy").toArray()){
             auto root=new QTreeWidgetItem(modelHierarchy);
             const QJsonObject object=part.toObject();
@@ -483,7 +527,8 @@ class Studio : public QMainWindow {
         if(previewControlPath.isEmpty())return false;
         const quint64 nextId=previewRequestId+1;
         QSaveFile file(previewControlPath);
-        const QByteArray request=QByteArray::number(nextId)+'\n'+source.toUtf8()+'\n'+clip.toUtf8()+'\n';
+        const QString key = !clip.isEmpty() && mappedAnimations ? "mapped:" + clip : clip;
+        const QByteArray request=QByteArray::number(nextId)+'\n'+source.toUtf8()+'\n'+key.toUtf8()+'\n';
         if(!file.open(QIODevice::WriteOnly|QIODevice::Text)||file.write(request)!=request.size()||!file.commit())return false;
         removeFileIfSet(previewFramePath);
         previewRequestId=nextId;
@@ -618,49 +663,170 @@ class Studio : public QMainWindow {
         status->setText("Starting the background model renderer…");
     }
     void previewModel() {
+        if (isLocalAnimation(selection(models))) {
+            reportAnimationMessage("Open the exported Blender file to preview local animation.");
+            return;
+        }
         activePreview=previewPlaceholder;activePreviewState=nullptr;animationPreviewActive=false;
         previewSource(selection(models),{});
     }
     void previewAnimation() {
+        if (isLocalAnimation(selection(models))) {
+            reportAnimationMessage("Open the exported Blender file to preview local animation.");
+            return;
+        }
         const QString clip=selection(animations);
-        if(clip.isEmpty()){reportAnimationMessage("Select an animation in the Knight animations list.");return;}
+        if(clip.isEmpty()){reportAnimationMessage("Choose a clip in Animations.");return;}
         if(selection(models).isEmpty()){reportAnimationMessage("Select a model in the Models tab to preview this animation.");return;}
         activePreview=animationPreview;activePreviewState=nullptr;animationPreviewActive=true;
         previewSource(selection(models),clip);
     }
-    void scanAnimations() {
-        if(catalogProcess){catalogProcess->kill();catalogProcess->deleteLater();catalogProcess=nullptr;}
+    static bool isLocalAnimation(const QString &source) {
+        static const QStringList formats = {"blend", "fbx", "gltf", "glb"};
+        return formats.contains(QFileInfo(source).suffix().toLower());
+    }
+    QString localBlenderExecutable() const {
+        if (!blender->text().isEmpty()) return blenderExecutable();
+        const QString installed = QStandardPaths::findExecutable("blender");
+        if (!installed.isEmpty()) return installed;
+        // Newer .blend formats may require the artist's installed Blender.
+        const QString configured = defaults.value("blender").toString();
+        if (!configured.isEmpty()) return configured;
+#ifdef Q_OS_WIN
+        QSettings steam("HKEY_CURRENT_USER\\Software\\Valve\\Steam", QSettings::NativeFormat);
+        const QString steamPath = steam.value("SteamPath").toString();
+        QFile libraries(QDir(steamPath).filePath("steamapps/libraryfolders.vdf"));
+        if (!steamPath.isEmpty() && libraries.open(QIODevice::ReadOnly)) {
+            while (!libraries.atEnd()) {
+                const auto fields = libraries.readLine().split('"');
+                if (fields.size() < 4 || fields[1] != "path") continue;
+                const QString folder = QString::fromUtf8(fields[3]).replace("\\\\", "\\");
+                const QString path = QDir(folder).filePath("steamapps/common/Blender/blender.exe");
+                if (QFileInfo(path).isFile()) return path;
+            }
+        }
+#endif
+        return bundledBlender();
+    }
+    bool hasAnimationCatalog() const {
+        return !catalogModel.isEmpty() && catalogModel == selection(models);
+    }
+    void updateAnimationControls() {
+        const bool available = hasAnimationCatalog();
+        const QString clip = selection(animations);
+        const bool canExport = available && (!mappedAnimations || !legacyClips.isEmpty());
+        animationExportButton->setEnabled(!busy && canExport);
+        attachModel->setEnabled(!mappedAnimations || canExport);
+        fbx->setEnabled(!mappedAnimations || canExport);
+        ueNames->setEnabled(!mappedAnimations && !attachModel->isChecked());
+        ueCharacter->parentWidget()->setEnabled(!mappedAnimations && !attachModel->isChecked());
+        exportSingleAction->setEnabled(canExport && !clip.isEmpty() &&
+                                       (!mappedAnimations || legacyClips.contains(clip)));
+        animationPlay->setEnabled(available && !clip.isEmpty() && !isLocalAnimation(catalogModel));
+    }
+    void animationListMessage(const QString &message) {
+        catalogModel.clear();
+        mappedAnimations = false;
+        legacyClips.clear();
+        animationExportButton->setToolTip({});
         animations->clear();
-        const QString rsrc=QDir(game->text()).filePath("rsrc");
-        if(!QFileInfo::exists(rsrc+"/character/pc/model.dat")){
-            reportAnimationMessage("Choose a Spiral Knights installation to list animations.");return;
+        auto row = new QListWidgetItem(message, animations);
+        row->setFlags(Qt::NoItemFlags);
+        animationFilter->setEnabled(false);
+        updateAnimationControls();
+    }
+    void scanAnimations() {
+        if (catalogProcess) {
+            auto old = catalogProcess;
+            catalogProcess = nullptr;
+            old->kill();
+            old->deleteLater();
         }
-        const QString runtime=javaExecutable();
-        if(!QFileInfo(runtime).isFile()||!QFileInfo(backend("trs-export.jar")).isFile()){
-            reportAnimationMessage("The animation catalog needs the packaged Java backend.");return;
+        const QString model = selection(models);
+        animationFilter->clear();
+        const bool local = isLocalAnimation(model);
+        animationModel->setVisible(!model.isEmpty());
+        animationModel->setText(model.isEmpty() ? QString() : local ? QFileInfo(model).fileName() : models->currentItem()->text());
+        animationModel->setToolTip(QDir::toNativeSeparators(model));
+        if (!previewProcess || !animationPreviewActive || previewClosing)
+            animationPreview->setText(model.isEmpty() ? "Select a model to see its animations." :
+                                      local ? "Open the exported Blender file to preview local clips." :
+                                              "Select an animation to preview it.");
+        if (model.isEmpty()) {
+            animationListMessage("Select a model in the Models tab.");
+            return;
         }
-        reportAnimationMessage("Reading stored animations…");
+        const QString rsrc = QDir(game->text()).filePath("rsrc");
+        if (!local && !QDir(rsrc).exists()) {
+            animationListMessage("Choose a Spiral Knights installation.");return;
+        }
+        const QString runtime = local ? localBlenderExecutable() : javaExecutable();
+        const QString script = backend(local ? "local_animation.py" : "trs-export.jar");
+        if (!QFileInfo(runtime).isFile() || !QFileInfo(script).isFile()) {
+            animationListMessage("The animation catalog backend is missing.");return;
+        }
+        animationListMessage("Reading animations…");
         auto catalog=new QProcess(this);catalogProcess=catalog;
         catalog->setProcessChannelMode(QProcess::MergedChannels);
         catalog->setProgram(runtime);
-        catalog->setArguments({"-Xshare:off","-cp",backend("trs-export.jar")+QDir::listSeparator()+QDir(game->text()).filePath("code/*"),"AnimationCatalog",rsrc});
-        connect(catalog,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this,catalog](int code,QProcess::ExitStatus state){
+        if (local)
+            catalog->setArguments({"--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1",
+                                   "--python", script, "--", model, "--catalog"});
+        else
+            catalog->setArguments({"-Xshare:off","-cp",script+QDir::listSeparator()+QDir(game->text()).filePath("code/*"),"AnimationCatalog",rsrc,model});
+        connect(catalog,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this,catalog,model](int code,QProcess::ExitStatus state){
             const QByteArray output=catalog->readAllStandardOutput();
             if(catalogProcess!=catalog){catalog->deleteLater();return;}
             catalogProcess=nullptr;catalog->deleteLater();
+            if (model != selection(models)) return;
             const QByteArray marker="TRS_ANIMATION_CATALOG:";
             const int start=output.lastIndexOf(marker);
-            if(code||state!=QProcess::NormalExit||start<0){reportAnimationMessage("Could not read animations: "+QString::fromLocal8Bit(output.right(240)).trimmed());return;}
+            if(code||state!=QProcess::NormalExit||start<0){
+                animationListMessage("Could not read animations. See the log.");
+                reportAnimationMessage("Could not read animations: "+QString::fromLocal8Bit(output.right(240)).trimmed());return;
+            }
             QJsonParseError error;
             const QJsonDocument doc=QJsonDocument::fromJson(output.mid(start+marker.size()).split('\n').first().trimmed(),&error);
-            if(error.error!=QJsonParseError::NoError||!doc.isArray()){reportAnimationMessage("Animation catalog returned invalid data.");return;}
-            for(const QJsonValue &value:doc.array()){
-                const QString name=value.toString();auto item=new QListWidgetItem(name,animations);item->setData(Qt::UserRole,name);
+            const QJsonValue clips = doc.isArray() ? QJsonValue(doc.array()) : doc.object().value("clips");
+            if(error.error!=QJsonParseError::NoError||!clips.isArray()){animationListMessage("Animation catalog returned invalid data.");return;}
+            mappedAnimations = doc.object().value("mapped").toBool();
+            if (mappedAnimations && QFileInfo(backend("legacy/LegacyAnimation.exe")).isFile()) {
+                for (const auto &clip : doc.object().value("fileClips").toArray())
+                    legacyClips.insert(clip.toString());
             }
-            reportAnimationMessage(QString("%1 stored animations available. Select one to preview.").arg(animations->count()));
+            animations->clear();
+            for(const QJsonValue &value:clips.toArray()){
+                const QString name=value.toString();
+                if (name.isEmpty()) continue;
+                auto item=new QListWidgetItem(name,animations);item->setData(Qt::UserRole,name);
+                if (mappedAnimations && !legacyClips.contains(name))
+                    item->setToolTip("Available in live preview.");
+            }
+            if (!animations->count()) {
+                animationListMessage("No exportable animations for this model.");
+                animationPreview->setText("No animation available to preview.");
+                return;
+            }
+            catalogModel = model;
+            if (mappedAnimations) {
+                animationModel->setText(animationModel->text() +
+                    QString("\n%1 mapped clips · %2 available to the legacy exporter")
+                        .arg(animations->count()).arg(legacyClips.size()));
+                animationExportButton->setToolTip("Uses the original C# exporter for file-based clips.");
+            }
+            animationFilter->setEnabled(true);
+            updateAnimationControls();
+            if (!requestedPreviewClip.isEmpty()) {
+                const auto matches = animations->findItems(requestedPreviewClip, Qt::MatchExactly);
+                requestedPreviewClip.clear();
+                if (!matches.isEmpty()) {
+                    animations->setCurrentItem(matches.first());
+                    previewAnimation();
+                }
+            }
         });
         connect(catalog,&QProcess::errorOccurred,this,[this,catalog](QProcess::ProcessError e){
-            if(e==QProcess::FailedToStart&&catalogProcess==catalog){catalogProcess=nullptr;reportAnimationMessage("Could not start the animation catalog: "+catalog->errorString());catalog->deleteLater();}
+            if(e==QProcess::FailedToStart&&catalogProcess==catalog){catalogProcess=nullptr;animationListMessage("Could not start the animation catalog.");reportAnimationMessage(catalog->errorString());catalog->deleteLater();}
         });
         catalog->start();
     }
@@ -669,11 +835,13 @@ class Studio : public QMainWindow {
         layout->setContentsMargins(6,6,6,6);layout->setSpacing(4);
         auto row=new QHBoxLayout;layout->addLayout(row,1);
         auto left=new QVBoxLayout;row->addLayout(left,1);
-        auto filter=new QLineEdit;filter->setPlaceholderText("Filter animations…");left->addWidget(filter);
-        animations=new QListWidget;left->addWidget(animations,1);
-        auto scan=new QPushButton("Scan game animations");left->addWidget(scan);
-        auto selectionHint=new QLabel("Select a model in Models, then select an animation here. Attached exports keep the original SK skeleton names.");
-        selectionHint->setWordWrap(true);left->addWidget(selectionHint);
+        animationModel=new QLabel;animationModel->setTextFormat(Qt::PlainText);
+        animationModel->setWordWrap(true);animationModel->setMinimumWidth(0);
+        animationModel->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+        left->addWidget(animationModel);
+        animationFilter=new QLineEdit;animationFilter->setPlaceholderText("Filter animations…");left->addWidget(animationFilter);
+        animations=new QListWidget;animations->setWordWrap(true);left->addWidget(animations,1);
+        auto scan=new QPushButton("Refresh animations");left->addWidget(scan);
         auto right=new QVBoxLayout;row->addLayout(right,2);
         animationPreview=new QLabel("Select a model in Models, then choose and preview an animation.");
         animationPreview->setMinimumHeight(240);animationPreview->setAlignment(Qt::AlignCenter);animationPreview->setWordWrap(true);
@@ -681,7 +849,7 @@ class Studio : public QMainWindow {
         animationPreview->setStyleSheet("QLabel{border:1px solid palette(mid);border-radius:4px;background:palette(base);color:palette(text);}");
         right->addWidget(animationPreview,1);
         auto previewControls=new QGridLayout;previewControls->setContentsMargins(0,0,0,0);previewControls->setHorizontalSpacing(6);previewControls->setVerticalSpacing(4);
-        auto play=new QPushButton("Preview selected animation");previewControls->addWidget(play,0,0);
+        animationPlay=new QPushButton("Preview selected animation");previewControls->addWidget(animationPlay,0,0);
         auto close=new QPushButton("Close preview");previewControls->addWidget(close,1,0);
         attachModel=new QCheckBox("Attach selected model in Blender export");previewControls->addWidget(attachModel,0,1);
         fbx=new QCheckBox("Also export FBX clips");previewControls->addWidget(fbx,1,1);
@@ -692,14 +860,18 @@ class Studio : public QMainWindow {
         ueCharacter->setPlaceholderText("Optional: retarget onto this model's existing 88-bone armature");right->addLayout(ueForm);
         auto ueHint=new QLabel("UE retargeting is separate. Attached-model exports use the selected SK model and its original skeleton.");
         ueHint->setWordWrap(true);right->addWidget(ueHint);
-        connect(filter,&QLineEdit::textChanged,this,[this](const QString &s){for(int i=0;i<animations->count();i++)animations->item(i)->setHidden(!animations->item(i)->text().contains(s,Qt::CaseInsensitive));});
+        connect(animationFilter,&QLineEdit::textChanged,this,[this](const QString &s){
+            for(int i=0;i<animations->count();i++)animations->item(i)->setHidden(!animations->item(i)->text().contains(s,Qt::CaseInsensitive));
+            updateAnimationControls();
+        });
+        connect(animations,&QListWidget::currentItemChanged,this,[this]{updateAnimationControls();});
         connect(scan,&QPushButton::clicked,this,[this]{scanAnimations();});
         connect(animations,&QListWidget::itemDoubleClicked,this,[this](QListWidgetItem*){previewAnimation();});
-        connect(play,&QPushButton::clicked,this,[this]{previewAnimation();});
+        connect(animationPlay,&QPushButton::clicked,this,[this]{previewAnimation();});
         connect(close,&QPushButton::clicked,this,[this]{stopPreview();});
         connect(attachModel,&QCheckBox::toggled,this,[this,ueForm,ueHint](bool checked){
-            ueNames->setEnabled(!checked);
-            ueCharacter->parentWidget()->setEnabled(!checked);
+            ueNames->setEnabled(!checked && !mappedAnimations);
+            ueCharacter->parentWidget()->setEnabled(!checked && !mappedAnimations);
             ueNames->setVisible(!checked);
             ueForm->setRowVisible(ueCharacter->parentWidget(),!checked);
             ueHint->setVisible(!checked);
@@ -708,6 +880,63 @@ class Studio : public QMainWindow {
         attachModel->setChecked(true);
         return page;
     }
+    void scanModels(const QString &file, QLineEdit *filter) {
+        if (modelScan) {
+            auto old = modelScan;
+            modelScan = nullptr;
+            old->kill();
+            old->deleteLater();
+        }
+        const QString root = QDir(game->text()).filePath("rsrc");
+        if (game->text().trimmed().isEmpty() || !QDir(root).exists()) {
+            status->setText("Choose a Spiral Knights installation first.");
+            return;
+        }
+        auto scan = new QProcess(this);
+        modelScan = scan;
+        status->setText("Checking model file types…");
+        connect(scan,&QProcess::errorOccurred,this,[this,scan](QProcess::ProcessError error){
+            if (modelScan == scan && error == QProcess::FailedToStart) {
+                modelScan = nullptr;
+                status->setText("Could not start model scan. " + scan->errorString());
+                scan->deleteLater();
+            }
+        });
+        connect(scan,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,
+                [this,scan,root,file,filter](int code,QProcess::ExitStatus state){
+            scan->deleteLater();
+            if (modelScan != scan) return;
+            modelScan = nullptr;
+            if (root != QDir(game->text()).filePath("rsrc")) return;
+            const QByteArray data = scan->readAllStandardOutput();
+            const QByteArray marker = "TRS_MODELS:";
+            const int start = data.lastIndexOf(marker);
+            const auto doc = QJsonDocument::fromJson(data.mid(start + marker.size()).split('\n').first());
+            if (code || state != QProcess::NormalExit || start < 0 || !doc.isArray()) {
+                status->setText("Could not read the model list. Check the installation path.");
+                append(QString::fromLocal8Bit(scan->readAllStandardError().right(400)));
+                return;
+            }
+            if (!file.isEmpty() && doc.array().isEmpty()) {
+                status->setText("That .dat file is not a model. Choose a model configuration.");
+                return;
+            }
+            if (file.isEmpty()) models->clear();
+            else filter->clear();
+            for (const auto &entry : doc.array()) {
+                const QString name = file.isEmpty() ? entry.toString() : QDir(root).relativeFilePath(file);
+                auto item = new QListWidgetItem(name, models);
+                item->setData(Qt::UserRole, file.isEmpty() ? QDir(root).filePath(name) : file);
+                item->setHidden(!name.contains(filter->text(), Qt::CaseInsensitive));
+                if (!file.isEmpty()) models->setCurrentItem(item);
+            }
+            const QString message = file.isEmpty() ? QString("%1 models found.").arg(models->count()) : "Model selected.";
+            status->setText(message);
+            append("[Models] " + message + "\n");
+        });
+        scan->start(javaExecutable(), {"-Xshare:off","-cp",backend("trs-export.jar"),"ModelInspect",
+                                       file.isEmpty() ? root : file,"--list"});
+    }
     QWidget *modelPage() {
         auto page=new QWidget;auto row=new QHBoxLayout(page);
         row->setContentsMargins(6,6,6,6);row->setSpacing(4);
@@ -715,7 +944,7 @@ class Studio : public QMainWindow {
         auto filter=new QLineEdit;filter->setPlaceholderText("Filter model paths…");leftLayout->addWidget(filter);
         models=new QListWidget;leftLayout->addWidget(models,1);
         auto scan=new QPushButton("Scan game models");leftLayout->addWidget(scan);
-        auto choose=new QPushButton("Choose model .dat…");leftLayout->addWidget(choose);
+        auto choose=new QPushButton("Choose model…");leftLayout->addWidget(choose);
         modelSummary=new QLabel("Choose a model .dat file. Double-click a model to preview it.");modelSummary->setWordWrap(true);leftLayout->addWidget(modelSummary);
         row->addLayout(leftLayout,1);
         auto details=new QVBoxLayout;details->setContentsMargins(0,0,0,0);details->setSpacing(4);
@@ -730,7 +959,7 @@ class Studio : public QMainWindow {
         auto previewButtons=new QGridLayout;previewButtons->setContentsMargins(0,0,0,0);previewButtons->setHorizontalSpacing(6);previewButtons->setVerticalSpacing(4);
         auto preview=new QPushButton("Preview selected model");previewButtons->addWidget(preview,0,0);
         auto closePreview=new QPushButton("Close preview");previewButtons->addWidget(closePreview,1,0);
-        auto blenderPreview=new QPushButton("Export and open model in Blender");previewButtons->addWidget(blenderPreview,0,1);
+        auto blenderPreview=new QPushButton("Export and open static model in Blender");previewButtons->addWidget(blenderPreview,0,1);
         glb=new QCheckBox("Also export a single .glb model");glb->setChecked(true);previewButtons->addWidget(glb,1,1);
         previewButtons->setColumnStretch(0,1);previewButtons->setColumnStretch(1,1);details->addLayout(previewButtons);
         auto modelDetailsToggle=new QToolButton;modelDetailsToggle->setText("Model details");modelDetailsToggle->setCheckable(true);
@@ -751,20 +980,37 @@ class Studio : public QMainWindow {
             modelDetailsToggle->setArrowType(expanded?Qt::DownArrow:Qt::RightArrow);inspectionPanel->setVisible(expanded);settings.setValue("model-details-expanded",expanded);
         });
         row->addLayout(details,2);
-        connect(scan,&QPushButton::clicked,this,[this]{
-            models->clear();const QString root=QDir(game->text()).filePath("rsrc");QDirIterator it(root,{"*.dat"},QDir::Files,QDirIterator::Subdirectories);
-            while(it.hasNext()){const QString path=it.next();const QString name=QDir(root).relativeFilePath(path);
-                auto item=new QListWidgetItem(name,models);item->setData(Qt::UserRole,path);}
-            const QString message=QString("%1 .dat files found. Select a model to inspect.").arg(models->count());status->setText(message);append("[Models] "+message+"\n");
+        connect(scan,&QPushButton::clicked,this,[this,filter]{scanModels({},filter);});
+        connect(filter,&QLineEdit::textChanged,this,[this](const QString &text){
+            const QString before = selection(models);
+            for(int i=0;i<models->count();i++)models->item(i)->setHidden(!models->item(i)->text().contains(text,Qt::CaseInsensitive));
+            if (before != selection(models)) scanAnimations();
         });
-        connect(filter,&QLineEdit::textChanged,this,[this](const QString &text){for(int i=0;i<models->count();i++)models->item(i)->setHidden(!models->item(i)->text().contains(text,Qt::CaseInsensitive));});
-        connect(choose,&QPushButton::clicked,this,[this]{
-            const QString path=QFileDialog::getOpenFileName(this,"Select game model",QDir(game->text()).filePath("rsrc"),"Clyde model (*.dat)");
+        connect(choose,&QPushButton::clicked,this,[this,filter]{
+            const QString path=QFileDialog::getOpenFileName(this,"Select model",QDir(game->text()).filePath("rsrc"),"Models (*.dat *.blend *.fbx *.glb *.gltf)");
             if(path.isEmpty())return;
+            if (!isLocalAnimation(path)) return scanModels(path, filter);
+            if (modelScan) {
+                auto old = modelScan;
+                modelScan = nullptr;
+                old->kill();
+                old->deleteLater();
+            }
+            filter->clear();
             auto item=new QListWidgetItem(QDir(QDir(game->text()).filePath("rsrc")).relativeFilePath(path),models);
             item->setData(Qt::UserRole,path);models->setCurrentItem(item);
         });
-        connect(models,&QListWidget::currentItemChanged,this,[this](QListWidgetItem *item){inspectModel(item?item->data(Qt::UserRole).toString():QString());});
+        connect(models, &QListWidget::currentItemChanged, this, [this,blenderPreview](QListWidgetItem *item){
+            const QString path = item ? item->data(Qt::UserRole).toString() : QString();
+            const bool local = isLocalAnimation(path);
+            inspectModel(local ? QString() : path);
+            if (local) modelSummary->setText("Model export keeps any existing rig and clips. For a single clip, use Animations.");
+            blenderPreview->setText(local ? "Export and open model in Blender" : "Export and open static model in Blender");
+            static_cast<QPushButton*>(exportButtons[1])->setText(local ? "Export selected model" : "Export static model");
+            requestedPreviewClip.clear();
+            if (animationPreviewActive && previewProcess) stopPreview();
+            if (!batch) scanAnimations();
+        });
         connect(models,&QListWidget::itemDoubleClicked,this,[this](QListWidgetItem*){previewModel();});
         connect(preview,&QPushButton::clicked,this,[this]{previewModel();});
         connect(closePreview,&QPushButton::clicked,this,[this]{stopPreview();});
@@ -783,6 +1029,7 @@ protected:
         else {
             if(previewPollTimer)previewPollTimer->stop();
             if(inspectProcess)inspectProcess->kill();
+            if(modelScan)modelScan->kill();
             if(catalogProcess)catalogProcess->kill();
             if(previewProcess){auto viewer=previewProcess;viewer->kill();viewer->waitForFinished(1000);}
             clearPreviewWindow();removeFileIfSet(previewControlPath);removeFileIfSet(previewStatusPath);removeFileIfSet(previewFramePath);
@@ -818,7 +1065,7 @@ public:
             folderToggle->setArrowType(expanded?Qt::DownArrow:Qt::RightArrow);config->setVisible(expanded);settings.setValue("folders-expanded",expanded);
         });
         tabs=new QTabWidget;
-        tabs->addTab(animationPage(),"Knight animations");
+        tabs->addTab(animationPage(),"Animations");
         tabs->addTab(modelPage(),"Models");
         tabs->addTab(sourcePage("Select a saved SKSA scene. Static geometry, instances and textures are exported; runtime-only effects are listed in the report.",levels,false),"Levels");
         tabs->addTab(sourcePage("Select a skybox wrapper or model. Geometry and parallax metadata are preserved. Camera-follow motion is not baked.",skies,true),"Skyboxes");
@@ -826,20 +1073,17 @@ public:
         auto recipesInfo=new QLabel("Export all recipe definitions and their material, item, level, and property requirements. TRS reads the installed recipe.dat directly and checks every recipe implementation, ingredient, and parameter against the saved XML before resolving derived recipes.");
         recipesInfo->setWordWrap(true);recipesLayout->addWidget(recipesInfo);recipesLayout->addStretch();
         tabs->addTab(recipesPage,"Recipes");
-        connect(tabs,&QTabWidget::currentChanged,this,[this](int index){
-            if(!batch&&index==0&&animations->count()==0&&!catalogProcess)scanAnimations();
+        connect(tabs,&QTabWidget::currentChanged,this,[this]{
             QTimer::singleShot(0,this,[this]{updatePreviewImage();});
         });
-        connect(game,&QLineEdit::editingFinished,this,[this]{if(tabs->currentIndex()==0)scanAnimations();});
-        QTimer::singleShot(0,this,[this]{if(!batch&&tabs->currentIndex()==0&&animations->count()==0&&QFileInfo::exists(QDir(game->text()).filePath("rsrc/character/pc/model.dat")))scanAnimations();});
         layout->addWidget(tabs,1);
         auto actions=new QHBoxLayout;
         auto exportStack=new QStackedWidget;
         auto animationActionsPage=new QWidget;auto animationActionsRow=new QHBoxLayout(animationActionsPage);animationActionsRow->setContentsMargins(0,0,0,0);
-        auto animationExportButton=new QPushButton("Export animation to Blender");
+        animationExportButton=new QPushButton("Export animation to Blender");
         animationExportButton->setFixedWidth(188);
         auto animationExportMenu=new QMenu(animationExportButton);
-        auto exportSingleAction=animationExportMenu->addAction("Export single animation");
+        exportSingleAction=animationExportMenu->addAction("Export single animation");
         auto exportAllAction=animationExportMenu->addAction("Export all animations");
         animationExportButton->setMenu(animationExportMenu);animationActionsRow->addWidget(animationExportButton);animationActionsRow->addStretch();
         exportButtons.append(animationExportButton);exportStack->addWidget(animationActionsPage);
@@ -848,7 +1092,7 @@ public:
             for(const QString &label:labels){auto button=new QPushButton(label);button->setFixedWidth(188);row->addWidget(button);exportButtons.append(button);}
             row->addStretch();exportStack->addWidget(page);return page;
         };
-        actionPage({"Export selected model to Blender"});
+        actionPage({"Export static model"});
         actionPage({"Export selected level to Blender"});
         actionPage({"Export selected skybox to Blender"});
         actionPage({"Export recipes to JSON"});
@@ -859,6 +1103,10 @@ public:
         status=new QLabel("Ready. Configure paths and choose an export.");status->setWordWrap(true);layout->addWidget(status);
         progress=new QProgressBar;progress->setRange(0,1);progress->setValue(0);layout->addWidget(progress);
         log=new QPlainTextEdit;log->setReadOnly(true);log->setMaximumBlockCount(10000);log->setMinimumHeight(82);log->setMaximumHeight(110);layout->addWidget(log);
+        connect(game,&QLineEdit::textChanged,this,[this]{
+            if (!batch && !isLocalAnimation(selection(models))) scanAnimations();
+        });
+        scanAnimations();
         connect(exportSingleAction,&QAction::triggered,this,[this]{exportSelectedAnimationRequested=true;start("animation",attachModel->isChecked()?selection(models):QString());});
         connect(exportAllAction,&QAction::triggered,this,[this]{exportSelectedAnimationRequested=false;start("animation",attachModel->isChecked()?selection(models):QString());});
         connect(exportButtons[1],&QAbstractButton::clicked,this,[this]{start("model",selection(models));});
@@ -877,6 +1125,129 @@ public:
             if(state!=QProcess::NormalExit||code<0||code>active.maximumExit){finish(false,QString("Failed during %1 (exit %2). See the log and retained partial output.").arg(active.title).arg(code));return;}
             next();
         });
+    }
+    void startLegacyAnimation(const QString &source) {
+        const QString root = QFileInfo(QDir(game->text()).filePath("rsrc")).absoluteFilePath();
+        const QString worker = backend("legacy/LegacyAnimation.exe");
+        const QString importer = backend("import_legacy_animation.py");
+        const QString blenderPath = blenderExecutable();
+        if (!QFileInfo(source).isFile() || !QDir(root).exists())
+            return finish(false, "Choose a Clyde model in the resource folder.");
+        if (!QFileInfo(worker).isFile() || !QFileInfo(importer).isFile() || !QFileInfo(blenderPath).isFile())
+            return finish(false, "The legacy exporter or Blender is missing.");
+        if (output->text().trimmed().isEmpty())
+            return finish(false, "Choose an export folder under Folders.");
+        selectedOutput = QFileInfo(output->text().trimmed()).absoluteFilePath();
+        if (!QDir().mkpath(selectedOutput))
+            return finish(false, "Cannot create the selected export folder.");
+        legacyWorkspace = std::make_unique<QTemporaryDir>();
+        if (!legacyWorkspace->isValid())
+            return finish(false, "Cannot create a working folder for the legacy exporter.");
+
+        previousPrefix.clear();
+        currentScene = {};
+        exportPrefix = prefixFor("legacy", source, {}, modelExportTitle(source, root));
+        if (!selectedAnimationClip.isEmpty()) {
+            const QString clip = exportSlug(selectedAnimationClip, 24);
+            if (!clip.isEmpty()) exportPrefix += "-" + clip;
+            exportPrefix += "-" + QString::fromLatin1(QCryptographicHash::hash(
+                selectedAnimationClip.toUtf8(), QCryptographicHash::Sha256).toHex().left(10));
+        }
+        if (!selectedAnimationAttached) exportPrefix += "-rig";
+        logFile.setFileName(QDir(selectedOutput).filePath(exportPrefix + ".export.log"));
+        if (!logFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            return finish(false, "Cannot write the export log.");
+        stagingPath = QDir(selectedOutput).filePath(".trs-stage-" + QUuid::createUuid().toString(QUuid::WithoutBraces));
+        if (!QDir().mkpath(stagingPath))
+            return finish(false, "Cannot create the export staging folder.");
+        resultPath = QDir(stagingPath).filePath("Animation.blend");
+        bundlePath = QDir(stagingPath).filePath("scene-report.json");
+
+        const QString glbPath = QDir(legacyWorkspace->path()).filePath("Animation.glb");
+        QStringList legacyArgs{root, QFileInfo(source).absoluteFilePath(), glbPath};
+        if (!selectedAnimationClip.isEmpty()) legacyArgs << selectedAnimationClip;
+        pending.append({"Run original C# animation exporter", worker, legacyArgs});
+        QStringList blenderArgs{"--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1",
+                                "--python", importer, "--", glbPath, resultPath, source};
+        QStringList expectedClips = legacyClips.values();
+        expectedClips.sort();
+        if (!selectedAnimationClip.isEmpty()) expectedClips = {selectedAnimationClip};
+        for (const auto &clip : expectedClips) blenderArgs << "--expected" << clip;
+        if (fbx->isChecked()) blenderArgs << "--fbx";
+        if (glb->isChecked()) blenderArgs << "--glb";
+        if (!selectedAnimationAttached) blenderArgs << "--rig-only";
+        pending.append({"Import legacy animation in Blender", blenderPath, blenderArgs});
+        append("Source: " + source + "\nOutput: " + selectedOutput + "\n");
+        setExportButtonsEnabled(false);
+        cancel->setEnabled(true);
+        openResult->setEnabled(false);
+        tabs->setEnabled(false);
+        progress->setRange(0,0);
+        progress->setFormat("Processing animation");
+        next();
+    }
+    void startLocalAnimation(const QString &source, bool wholeModel = false) {
+        const QFileInfo input(source);
+        if (!wholeModel && !batch && exportSelectedAnimationRequested && selectedAnimationClip.isEmpty())
+            return finish(false, "Select an animation from this model first.");
+        const QString target = !wholeModel && (batch || !attachModel->isChecked()) ? ueCharacter->text().trimmed() : QString();
+        const QString mapping = wholeModel ? QString() : localBoneMap;
+        const QString executable = localBlenderExecutable();
+        if (!input.isFile() || !isLocalAnimation(source))
+            return finish(false, "Choose an animated .blend, .fbx, .glb or .gltf file.");
+        if (!target.isEmpty() && (!QFileInfo(target).isFile() || !target.endsWith(".blend", Qt::CaseInsensitive)))
+            return finish(false, "Choose a rigged .blend file as the target.");
+        if (!mapping.isEmpty() && (target.isEmpty() || !QFileInfo(mapping).isFile()))
+            return finish(false, "A bone map requires a target character and a readable JSON file.");
+        if (!QFileInfo(executable).isFile() || !QFileInfo(backend("local_animation.py")).isFile())
+            return finish(false, "Check the Blender executable and the local animation backend.");
+        if (output->text().trimmed().isEmpty())
+            return finish(false, "Choose an export folder under Folders.");
+        selectedOutput = QFileInfo(output->text().trimmed()).absoluteFilePath();
+        if (!QDir().mkpath(selectedOutput))
+            return finish(false, "Cannot create the selected export folder.");
+        previousPrefix.clear();
+        currentScene = {};
+        exportPrefix = prefixFor(wholeModel ? "model" : "local", source, {}, modelExportTitle(source));
+        if (!selectedAnimationClip.isEmpty())
+            exportPrefix += "-" + QString::fromLatin1(QCryptographicHash::hash(selectedAnimationClip.toUtf8(), QCryptographicHash::Sha256).toHex().left(10));
+        if (!target.isEmpty()) {
+            QByteArray identity = QFileInfo(target).canonicalFilePath().toUtf8();
+            if (!mapping.isEmpty()) identity += "|" + QFileInfo(mapping).canonicalFilePath().toUtf8();
+            exportPrefix += "-" + QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex().left(10));
+        }
+        for (const auto &path : {source, target}) {
+            if (path.isEmpty()) continue;
+            for (const auto &suffix : {".blend", ".glb"}) {
+                if (QFileInfo(path) == QFileInfo(QDir(selectedOutput).filePath(exportPrefix + suffix)))
+                    return finish(false, "Choose a different output folder to preserve the input files.");
+            }
+        }
+        logFile.setFileName(QDir(selectedOutput).filePath(exportPrefix + ".export.log"));
+        if (!logFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            return finish(false, "Cannot write the export log.");
+        stagingPath = QDir(selectedOutput).filePath(".trs-stage-" + QUuid::createUuid().toString(QUuid::WithoutBraces));
+        resultPath = QDir(stagingPath).filePath("Animation.blend");
+        bundlePath = QDir(stagingPath).filePath("scene-report.json");
+        QStringList args = {"--background", "--factory-startup", "--disable-autoexec",
+                            "--python-exit-code", "1", "--python", backend("local_animation.py"),
+                            "--", input.absoluteFilePath(), resultPath};
+        if (!target.isEmpty()) args << "--target" << QFileInfo(target).absoluteFilePath();
+        if (!mapping.isEmpty()) args << "--map" << QFileInfo(mapping).absoluteFilePath();
+        if (!selectedAnimationClip.isEmpty()) args << "--clip" << selectedAnimationClip;
+        if (!wholeModel && fbx->isChecked()) args << "--fbx";
+        if (glb->isChecked()) args << "--glb";
+        if (wholeModel) args << "--model";
+        else if (!batch && !attachModel->isChecked() && target.isEmpty()) args << "--rig-only";
+        pending.append({"Process local animations", QFileInfo(executable).absoluteFilePath(), args});
+        append("Source: " + input.absoluteFilePath() + "\nOutput: " + selectedOutput + "\n");
+        setExportButtonsEnabled(false);
+        cancel->setEnabled(true);
+        openResult->setEnabled(false);
+        tabs->setEnabled(false);
+        progress->setRange(0, 0);
+        progress->setFormat("Processing animation");
+        next();
     }
     void startRecipes() {
         if(busy)return;
@@ -908,9 +1279,30 @@ public:
     void start(const QString &kind,const QString &source) {
         if(kind=="recipes"){startRecipes();return;}
         if(busy)return;
+        if(kind=="animation" && !batch && (!hasAnimationCatalog() || (mappedAnimations && legacyClips.isEmpty()))) {
+            reportAnimationMessage("Choose a model with exportable animations first.");
+            return;
+        }
         busy=true;cancelled=false;mode=kind;currentSource=source;log->clear();pending.clear();selectedOutput.clear();stagingPath.clear();ueResultPath.clear();
         selectedAnimationClip=kind=="animation"?(batch?batchAnimationClip:(exportSelectedAnimationRequested?selection(animations):QString())):QString();
         selectedAnimationAttached=kind=="animation"?(batch?!batchAnimationModel.isEmpty():attachModel->isChecked()):false;
+        const QString model = batch ? batchAnimationModel : selection(models);
+        if (kind == "animation" && mappedAnimations && hasAnimationCatalog()) {
+            mode = "local";
+            if (exportSelectedAnimationRequested && !legacyClips.contains(selectedAnimationClip))
+                return finish(false, "Choose a file-based clip to export.");
+            selectedAnimationAttached = attachModel->isChecked();
+            return startLegacyAnimation(model);
+        }
+        if (kind == "animation" && isLocalAnimation(model)) {
+            mode = "local";
+            currentSource = model;
+            return startLocalAnimation(model);
+        }
+        if (kind == "model" && isLocalAnimation(source)) {
+            mode = "local";
+            return startLocalAnimation(source, true);
+        }
         auto fail=[this](const QString &s){finish(false,s);};
         if(game->text().trimmed().isEmpty()){fail("Choose the Spiral Knights installation folder.");return;}
         if(output->text().trimmed().isEmpty()){fail("Choose an export folder.");return;}
@@ -1025,6 +1417,10 @@ public:
         for(auto pair:QList<QPair<QString,QLineEdit*>>{{"game",game},{"blender",blender},{"java",java},{"output",output},{"globals",globals},{"archive",archive},{"color-node",colorNode},{"ue-character",ueCharacter}})
             if(parser.isSet(pair.first))pair.second->setText(parser.value(pair.first));
         ueNames->setChecked(parser.isSet("ue-names")&&!parser.isSet("source-names"));fbx->setChecked(parser.isSet("fbx"));
+        localBoneMap = parser.value("bone-map");
+        if (parser.isSet("batch") && (isLocalAnimation(parser.value("animation-model")) ||
+            (parser.value("batch") == "model" && isLocalAnimation(parser.value("source")))))
+            glb->setChecked(parser.isSet("glb"));
         batchModelVariant=parser.value("model-variant");
         batchUeFbxClips=parser.value("ue-fbx-clips");
         batchAnimationClip=parser.value("animation-clip");
@@ -1042,10 +1438,8 @@ public:
             auto item=new QListWidgetItem(QDir(QDir(game->text()).filePath("rsrc")).relativeFilePath(source),models);
             item->setData(Qt::UserRole,source);models->setCurrentItem(item);
             if(parser.isSet("preview-animation")){
-                const QString clip=parser.value("preview-animation");
-                auto animationItem=new QListWidgetItem(clip,animations);animationItem->setData(Qt::UserRole,clip);
-                animations->setCurrentItem(animationItem);tabs->setCurrentIndex(0);
-                QTimer::singleShot(500,this,[this]{previewAnimation();});
+                requestedPreviewClip=parser.value("preview-animation");
+                tabs->setCurrentIndex(0);
             }else{
                 tabs->setCurrentIndex(1);
                 QTimer::singleShot(500,this,[this]{previewModel();});
@@ -1073,6 +1467,7 @@ int main(int argc,char **argv) {
     QApplication app(argc,argv);app.setApplicationName("ThreeRingsStudio");app.setOrganizationName("ThreeRingsSharp");app.setApplicationVersion(TRS_VERSION);
     QCommandLineParser parser;parser.setApplicationDescription("ThreeRings Studio export frontend");parser.addHelpOption();parser.addVersionOption();
     for(const auto &name:{"batch","source","game","blender","java","output","globals","archive","screenshot","color-node","cancel-after-ms","close-after-ms","model-variant","tab","ue-character","ue-fbx-clips","preview-source","preview-animation","animation-clip","animation-model","window-size"})parser.addOption({name,QString("Set %1").arg(name),"value"});
+    parser.addOption({"bone-map", "Source to target bone names for local animation retargeting", "file"});
     parser.addOption({"ue-names","Rename the exported source rig to anatomical UE bone names"});
     parser.addOption({"source-names","Keep original SK bone names (legacy override)"});parser.addOption({"fbx","Also export animation FBX files"});
     parser.addOption({"glb","Also export a single GLB for a selected model (enabled by default)"});parser.process(app);

@@ -163,8 +163,7 @@ namespace ThreeRingsSharp.DataHandlers.Parameters {
 							}
 						}
 					}
-					Debugger.Break();
-					throw new Exception();
+					throw new InvalidOperationException($"Cannot resolve parameter '{index}' in direct path '{path}'.");
 				}
 
 				// Standard path.

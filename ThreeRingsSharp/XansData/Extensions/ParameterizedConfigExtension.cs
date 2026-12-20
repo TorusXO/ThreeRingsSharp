@@ -2,6 +2,7 @@
 using System;
 using ThreeRingsSharp.DataHandlers.Parameters;
 using ThreeRingsSharp.Utility;
+using ThreeRingsSharp.XansData.XML.ConfigReferences;
 using static ThreeRingsSharp.DataHandlers.Parameters.XDirect;
 
 namespace ThreeRingsSharp.XansData.Extensions {
@@ -34,6 +35,12 @@ namespace ThreeRingsSharp.XansData.Extensions {
 					} else {
 						Parameter param = config.getParameter(strKey);
 						if (param is Parameter.Direct direct) {
+							if (ConfigReferenceBootstrapper.InstalledReferences != null &&
+								config is com.threerings.opengl.model.config.AnimationConfig &&
+								direct.paths.Length > 0 && Array.TrueForAll(direct.paths, path => path.StartsWith("implementation.actions[", StringComparison.Ordinal))) {
+								// Runtime frame actions include effects and audio. The legacy worker exports motion tracks.
+								continue;
+							}
 							XDirect dir = new XDirect(config, direct);
 							object newValue = args.getOrDefault(key, null);
 							try {

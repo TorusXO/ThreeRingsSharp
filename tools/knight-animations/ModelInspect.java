@@ -1,9 +1,40 @@
+import java.io.*;
 import java.lang.reflect.Array;
+import java.util.zip.InflaterInputStream;
 import java.nio.file.*;
 import java.util.*;
 
 /** Read-only summary for the Qt model browser. The game installation supplies the model classes. */
 public final class ModelInspect {
+    private static final String MODEL_CLASS = "com.threerings.opengl.model.config.ModelConfig";
+
+    // Read only the top-level type. An animation or UI file may also reference models.
+    private static boolean isModel(Path path) {
+        try (DataInputStream input = new DataInputStream(new BufferedInputStream(Files.newInputStream(path), 512))) {
+            if (input.readInt() != 0xfaceaf0e) return false;
+            int version = input.readUnsignedShort();
+            if ((version == 0x1000 || version == 0x1002) && input.readUnsignedShort() == 0x1000) {
+                try (DataInputStream data = new DataInputStream(new InflaterInputStream(input))) {
+                    if (data.readUnsignedShort() == 0x0109) return MODEL_CLASS.equals(data.readUTF());
+                }
+            }
+            return false;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static void listModels(Path root) throws IOException {
+        List<String> models = new ArrayList<>();
+        Path base = Files.isDirectory(root) ? root : root.getParent();
+        try (var files = Files.walk(root)) {
+            files.filter(p -> p.toString().endsWith(".dat") && Files.isRegularFile(p))
+                 .filter(ModelInspect::isModel)
+                 .forEach(p -> models.add(base.relativize(p).toString().replace('\\', '/')));
+        }
+        Collections.sort(models);
+        System.out.println("TRS_MODELS:" + KnightAnimationExport.json(models));
+    }
     static Object field(Object value,String name)throws Exception{return KnightAnimationExport.field(value,name);}
     static Object opt(Object value,String name){try{return field(value,name);}catch(Exception ignored){return null;}}
     static Map<String,Object> map(Object...items){return KnightAnimationExport.map(items);}
@@ -40,7 +71,7 @@ public final class ModelInspect {
         if(!path.startsWith(rsrc))throw new IllegalArgumentException("Model must be inside the game resource directory");
         System.setProperty("resource_dir",rsrc.toString());
         Object config=KnightAnimationExport.read(path);
-        if(!config.getClass().getName().equals("com.threerings.opengl.model.config.ModelConfig"))
+        if(!config.getClass().getName().equals(MODEL_CLASS))
             throw new IllegalArgumentException("Selected .dat is not a ModelConfig: "+config.getClass().getName());
         Object impl=field(config,"implementation");
         String type=impl==null?"Empty":impl.getClass().getSimpleName();
@@ -67,10 +98,15 @@ public final class ModelInspect {
         }
         return map("source",path.toString(),"relativePath",rsrc.relativize(path).toString().replace('\\','/'),
             "bytes",Files.size(path),"implementation",type,"selectedVariant",selected,
+            "articulated",opt(impl,"root")!=null,
             "variants",variants,"parameters",parameters,"hierarchy",hierarchy);
     }
     public static void main(String[]args)throws Exception {
-        if(args.length!=2)throw new IllegalArgumentException("Usage: ModelInspect <rsrc directory> <model.dat>");
+        if(args.length!=2)throw new IllegalArgumentException("Usage: ModelInspect <rsrc directory> <model.dat|--list>");
+        if(args[1].equals("--list")) {
+            listModels(Paths.get(args[0]).toAbsolutePath().normalize());
+            return;
+        }
         Path rsrc=Paths.get(args[0]).toAbsolutePath().normalize(),path=Paths.get(args[1]).toAbsolutePath().normalize();
         System.out.println("TRS_MODEL_INSPECT:"+KnightAnimationExport.json(inspect(rsrc,path)));
     }
