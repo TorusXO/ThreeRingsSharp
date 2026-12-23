@@ -85,12 +85,15 @@ public final class SceneExport {
     }
     static String name(Object ref)throws Exception{return (String)call(ref,"getName");}
     static Object legacyPlaceableModel(Object reference)throws Exception {
-        if(!name(reference).equals("Dynamic/Block/Treasure/Clockwork Tunnels"))return null;
+        String archivedName=name(reference);
+        if(!archivedName.equals("Dynamic/Block/Treasure/Clockwork Tunnels")&&
+            !archivedName.equals("Dynamic/Block/Treasure/Aurora Isles")&&
+            !archivedName.equals("Dynamic/Block/Treasure/Scarlet Fortress"))return null;
         // The installed placeable_tudey.xml defines its normal treasure block
-        // with this model and variant; the archived reference is unavailable.
+        // with this model and variant. The archived variants are unavailable.
         Object model=refClass.getConstructor(String.class).newInstance("world/dynamic/block/treasure/model.dat");
         ((Map)f(model,"_arguments")).put("Variant","Green");
-        issue(name(reference),"Legacy placeable represented by current-game normal treasure block (Variant Green); archived Clockwork Tunnels variant unavailable");
+        issue(archivedName,"Legacy placeable represented by current-game normal treasure block (Variant Green); archived variant unavailable");
         return model;
     }
     static double[][] identity(){return new double[][]{{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,1}};}
@@ -121,7 +124,7 @@ public final class SceneExport {
         Files.writeString(out.resolve("scene-report.json"),KnightAnimationExport.json(report));
     }
     static void issue(String source,String reason){if(issueKeys.add(source+reason)){
-        boolean limitation=reason.startsWith("Runtime feature retained")||reason.startsWith("GUI text billboard retained")||reason.startsWith("Legacy static-set variant substituted")||reason.startsWith("Legacy placeable represented by")||reason.startsWith("Invalid source normals repaired");
+        boolean limitation=reason.startsWith("Runtime feature retained")||reason.startsWith("GUI text billboard retained")||reason.startsWith("Legacy static-set variant substituted")||reason.startsWith("Legacy placeable represented by")||reason.startsWith("Legacy scene-global represented by")||reason.startsWith("Invalid source normals repaired");
         if(!limitation)errors++;
         issues.add(map("source",source,"reason",reason,"severity",limitation?"limitation":"error"));
     }}
@@ -149,7 +152,7 @@ public final class SceneExport {
         // Loading unrelated gameplay groups fails on stripped game classes. Initialize
         // only the render/scene groups; retain the game's resource-class registry.
         Method props=null;
-        for(String name:new String[]{"lc","kV"}){
+        for(String name:new String[]{"lc","kV","lg"}){
             try{
                 Method candidate=cm.getDeclaredMethod(name);
                 if(candidate.getReturnType()==void.class&&Modifier.isProtected(candidate.getModifiers())){props=candidate;break;}
@@ -577,20 +580,33 @@ public final class SceneExport {
                         continue;
                     }
                     Object original=publicMethod(entry.getClass(),globalOriginalClass,false,cm).invoke(entry,manager);
-                    LegacyAlias alias=legacyAliases.get(name(reference));
+                    String referenceName=name(reference);
+                    LegacyAlias alias=legacyAliases.get(referenceName);
                     Map<?,?> selected=(Map<?,?>)f(reference,"_arguments");
-                    String runtimeDefinition=legacyRuntimeGlobals.get(name(reference));
+                    String runtimeDefinition=legacyRuntimeGlobals.get(referenceName);
                     if(runtimeDefinition!=null){
                         metadata.add(map("id",id,"type",kind,"reference",String.valueOf(reference),"selectedArguments",snapshot(selected,0),"legacyDefinitionXml",runtimeDefinition,"reason","legacy dungeon scene-global is runtime metadata"));
-                        issue("Entry "+id+" GlobalEntry","Runtime feature retained as metadata: legacy dungeon scene-global "+name(reference));
+                        issue("Entry "+id+" GlobalEntry","Runtime feature retained as metadata: legacy dungeon scene-global "+referenceName);
                         continue;
                     }
-                    Object parameterModel=selected.get("Model");
-                    boolean directModel=original==missingGlobal
-                        &&name(reference).equals("Environment/Model")&&refClass.isInstance(parameterModel);
-                    if(!directModel&&original==missingGlobal)original=resolveGlobal(manager,reference,new LinkedHashSet<>());
-                    Object model=directModel?parameterModel:opt(original,"model");
-                    metadata.add(map("id",id,"type",kind,"reference",String.valueOf(reference),"configuration",directModel?map("kind","parameterized environment model","model",String.valueOf(model)):snapshot(original,0),"selectedArguments",snapshot(selected,0),"legacyAlias",alias==null?null:map("target",alias.target,"targetReference",String.valueOf(alias.targetReference),"definitionXml",alias.definition)));
+                    Object directModel=null;
+                    String directModelKind=null;
+                    if(original==missingGlobal){
+                        Object parameterModel=selected.get("Model");
+                        if(referenceName.equals("Environment/Model")&&refClass.isInstance(parameterModel)){
+                            directModel=parameterModel;
+                            directModelKind="parameterized environment model";
+                        }else if(alias==null&&selected.isEmpty()&&referenceName.equals("Environment/Custom/Town/Guild Hall/Skybox - Guild Hall")){
+                            // The saved default Guild Hall scene-global names this skybox model.
+                            String modelPath="world/skybox/clockwork_tunnels/tier1/model_guildhall.dat";
+                            directModel=refClass.getConstructor(String.class).newInstance(modelPath);
+                            directModelKind="legacy Guild Hall skybox fallback";
+                            issue(referenceName,"Legacy scene-global represented by the default Guild Hall skybox: "+modelPath);
+                        }else original=resolveGlobal(manager,reference,new LinkedHashSet<>());
+                    }
+                    Object model=directModel==null?opt(original,"model"):directModel;
+                    Object configuration=directModel==null?snapshot(original,0):map("kind",directModelKind,"model",String.valueOf(model));
+                    metadata.add(map("id",id,"type",kind,"reference",String.valueOf(reference),"configuration",configuration,"selectedArguments",snapshot(selected,0),"legacyAlias",alias==null?null:map("target",alias.target,"targetReference",String.valueOf(alias.targetReference),"definitionXml",alias.definition)));
                     if(model!=null)for(Map<String,Object>part:asset(model,manager,new HashSet<>())){
                         Map<String,Object>placed=transformed(part,matrix(opt(original,"transform")));
                         instances.add(map("entry",id,"type",kind,"model",name(model),"reference",String.valueOf(reference),"mesh",part.get("mesh"),"matrix",placed.get("matrix"),"skybox",Boolean.TRUE.equals(part.get("skybox"))||name(model).startsWith("world/skybox/"),"configuration",part.get("configuration")));
